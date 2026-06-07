@@ -1,0 +1,34 @@
+# Зависимости и локальный pnpm store.
+node_modules/
+.pnpm-store/
+
+# Артефакты сборки и тестов.
+dist/
+coverage/
+*.tsbuildinfo
+
+# Секреты и локальные env-файлы.
+.env
+.env.*
+!.env.example
+.envrc
+
+# Логи пакетных менеджеров и runtime.
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Локальные кэши инструментов.
+.cache/
+.eslintcache
+.turbo/
+
+# Локальные настройки редакторов и ОС.
+.DS_Store
+.idea/
+.vscode/
+
+# Локальные Docker Compose переопределения.
+docker-compose.override.yml
