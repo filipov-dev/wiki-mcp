@@ -7,6 +7,52 @@ info:
     Сами MCP tools вызываются через JSON-RPC метод `tools/call` на `POST /mcp`.
 servers:
   - url: http://localhost:3000
+x-mcp-tools:
+  - name: wiki_get_page
+    group: pages
+  - name: wiki_get_page_by_id
+    group: pages
+  - name: wiki_list_descendants
+    group: pages
+  - name: wiki_create_page
+    group: pages
+  - name: wiki_update_page
+    group: pages
+  - name: wiki_append_content
+    group: pages
+  - name: wiki_delete_page
+    group: pages
+  - name: wiki_download_attachment_by_slug
+    group: attachments
+    binary-output: base64-or-sandbox-path
+  - name: wiki_list_attachments
+    group: attachments
+  - name: wiki_attach_uploaded_files
+    group: attachments
+  - name: wiki_download_attachment_by_id
+    group: attachments
+    binary-output: base64-or-sandbox-path
+  - name: wiki_delete_attachment
+    group: attachments
+  - name: wiki_create_upload_session
+    group: upload-sessions
+  - name: wiki_abort_all_upload_sessions
+    group: upload-sessions
+  - name: wiki_get_upload_session
+    group: upload-sessions
+  - name: wiki_upload_file_part
+    group: upload-sessions
+    binary-input: base64-or-sandbox-path
+    part-size-bytes:
+      minimum: 5242880
+      maximum: 16777216
+      last-part-minimum: 1
+  - name: wiki_finish_upload_session
+    group: upload-sessions
+  - name: wiki_abort_upload_session
+    group: upload-sessions
+  - name: wiki_raw_request
+    group: fallback-json
 paths:
   /health:
     get:
@@ -76,6 +122,38 @@ paths:
                     name: wiki_list_descendants
                     arguments:
                       slug: homepage
+              uploadFilePart:
+                summary: Загрузка части файла из разрешенного каталога
+                value:
+                  jsonrpc: "2.0"
+                  id: 4
+                  method: tools/call
+                  params:
+                    name: wiki_upload_file_part
+                    arguments:
+                      session_id: 00000000-0000-4000-8000-000000000000
+                      part_number: 1
+                      is_last_part: false
+                      source:
+                        type: path
+                        path: uploads/archive.zip
+                        offset: 0
+                        length: 5242880
+              downloadAttachment:
+                summary: Скачивание вложения в разрешенный каталог
+                value:
+                  jsonrpc: "2.0"
+                  id: 5
+                  method: tools/call
+                  params:
+                    name: wiki_download_attachment_by_id
+                    arguments:
+                      page_id: 123
+                      file_id: 456
+                      destination:
+                        type: path
+                        path: downloads/manual.pdf
+                        overwrite: false
       responses:
         "200":
           description: JSON-RPC ответ MCP.

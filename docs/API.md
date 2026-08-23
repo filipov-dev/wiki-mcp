@@ -123,9 +123,200 @@ Yandex Wiki API: `POST /pages/{id}/append-content`.
 
 Yandex Wiki API: `DELETE /pages/{id}`.
 
+## Безопасная передача файлов
+
+Tools загрузки и скачивания используют discriminated union:
+
+- `{ "type": "base64", ... }` — бинарные данные в base64, не более 16 МиБ после декодирования;
+- `{ "type": "path", "path": "relative/file.bin", ... }` — относительный путь внутри `WIKI_FILES_ROOT`.
+
+Path-режим отключен, если `WIKI_FILES_ROOT` не задан. Абсолютные пути, сегменты `..`, выход через symlink и неявная перезапись существующего файла запрещены. Абсолютный путь корня не возвращается в MCP-ответах и ошибках.
+
+Download tools возвращают:
+
+```json
+{
+  "type": "base64",
+  "data": "AAEC",
+  "size": 3,
+  "content_type": "application/octet-stream"
+}
+```
+
+или:
+
+```json
+{
+  "type": "path",
+  "path": "downloads/file.bin",
+  "size": 3,
+  "content_type": "application/octet-stream"
+}
+```
+
+### `wiki_download_attachment_by_slug`
+
+Скачивает вложение по slug страницы и имени файла.
+
+Параметры:
+
+- `slug` string, обязательно.
+- `file_name` string, обязательно.
+- `destination` object, обязательно:
+  - `{ "type": "base64" }`;
+  - `{ "type": "path", "path": "downloads/file.bin", "overwrite": false }`.
+
+Yandex Wiki API: `GET /pages/attachments/download_by_url` с `url=<slug>/.files/<file_name>` и `download=true`.
+
+### `wiki_list_attachments`
+
+Получает прикрепленные к странице файлы.
+
+Параметры:
+
+- `page_id` integer, обязательно.
+- `cursor` string, опционально.
+- `order_by` enum: `name`, `size`, `created_at`; опционально.
+- `order_direction` enum: `asc`, `desc`; по умолчанию `asc`.
+- `page_size` integer 1–100; по умолчанию `50`.
+
+Yandex Wiki API: `GET /pages/{page_id}/attachments`.
+
+### `wiki_attach_uploaded_files`
+
+Прикрепляет к странице файлы из завершенных сессий загрузки.
+
+Параметры:
+
+- `page_id` integer, обязательно.
+- `upload_sessions` array UUID, минимум один элемент.
+
+Yandex Wiki API: `POST /pages/{page_id}/attachments`.
+
+### `wiki_download_attachment_by_id`
+
+Скачивает вложение по постоянному ID.
+
+Параметры:
+
+- `page_id` integer, обязательно.
+- `file_id` integer, обязательно.
+- `destination` object, обязательно; формат совпадает с `wiki_download_attachment_by_slug`.
+
+Yandex Wiki API: `GET /pages/{page_id}/attachments/{file_id}/download`.
+
+### `wiki_delete_attachment`
+
+Удаляет вложение страницы.
+
+Параметры:
+
+- `page_id` integer, обязательно.
+- `file_id` integer, обязательно.
+
+Yandex Wiki API: `DELETE /pages/{page_id}/attachments/{file_id}`.
+
+### `wiki_create_upload_session`
+
+Создает multipart-сессию загрузки.
+
+Параметры:
+
+- `file_name` string, обязательно.
+- `file_size` positive safe integer, полный размер файла в байтах.
+
+Yandex Wiki API: `POST /upload_sessions`.
+
+### `wiki_abort_all_upload_sessions`
+
+Прерывает все активные upload sessions текущего пользователя. Параметров нет.
+
+Yandex Wiki API: `POST /upload_sessions/abort_all`.
+
+### `wiki_get_upload_session`
+
+Возвращает состояние сессии загрузки.
+
+Параметры:
+
+- `session_id` UUID, обязательно.
+
+Yandex Wiki API: `GET /upload_sessions/{session_id}`.
+
+### `wiki_upload_file_part`
+
+Загружает часть файла с `Content-Type: application/octet-stream`. Обычная часть должна занимать от 5 до 16 МиБ. Последняя часть может занимать от 1 байта до 16 МиБ.
+
+Параметры:
+
+- `session_id` UUID, обязательно.
+- `part_number` integer 1–10000, обязательно; первая часть имеет номер 1.
+- `is_last_part` boolean, по умолчанию `false`; снимает минимальный лимит 5 МиБ, но не завершает сессию.
+- `source` object, обязательно:
+  - `{ "type": "base64", "data": "..." }`;
+  - `{ "type": "path", "path": "uploads/file.bin", "offset": 0, "length": 5242880 }`.
+
+Если `length` не передана, читается остаток локального файла от `offset`, но не более 16 МиБ.
+
+Yandex Wiki API: `PUT /upload_sessions/{session_id}/upload_part?part_number=N`.
+
+### `wiki_finish_upload_session`
+
+Собирает части и завершает сессию.
+
+Параметры:
+
+- `session_id` UUID, обязательно.
+
+Yandex Wiki API: `POST /upload_sessions/{session_id}/finish`.
+
+### `wiki_abort_upload_session`
+
+Прерывает указанную сессию.
+
+Параметры:
+
+- `session_id` UUID, обязательно.
+
+Yandex Wiki API: `POST /upload_sessions/{session_id}/abort`.
+
+### Пример multipart upload
+
+После `wiki_create_upload_session` загрузите обычную часть:
+
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000000",
+  "part_number": 1,
+  "is_last_part": false,
+  "source": {
+    "type": "path",
+    "path": "uploads/archive.zip",
+    "offset": 0,
+    "length": 5242880
+  }
+}
+```
+
+Последнюю короткую часть можно передать как base64:
+
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000000",
+  "part_number": 2,
+  "is_last_part": true,
+  "source": {
+    "type": "base64",
+    "data": "AAEC"
+  }
+}
+```
+
+Затем вызовите `wiki_finish_upload_session` и `wiki_attach_uploaded_files`.
+
 ### `wiki_raw_request`
 
-Выполняет произвольный относительный запрос к Public API Yandex Wiki. Нужен для разделов, для которых пока нет отдельного typed tool.
+Выполняет произвольный относительный JSON-запрос к Public API Yandex Wiki. Нужен для разделов, для которых пока нет отдельного typed tool. Binary body и произвольные локальные пути через этот tool не поддерживаются.
 
 Параметры:
 
