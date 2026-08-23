@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v4";
 import { FileSandbox } from "./fileSandbox.js";
 import { registerAttachmentTools } from "./tools/attachments.js";
+import { registerFileIngressTool, type FileIngressService } from "./tools/fileIngress.js";
 import { runWikiCall } from "./tools/shared.js";
 import { registerUploadSessionTools } from "./tools/uploadSessions.js";
 import { type QueryValue, type YandexWikiClient } from "./yandexWikiClient.js";
@@ -18,7 +19,11 @@ function fieldsToQuery(fields: string[] | undefined): string | undefined {
   return fields?.join(",");
 }
 
-export function createWikiMcpServer(client: YandexWikiClient, fileSandbox = new FileSandbox(undefined)): McpServer {
+export function createWikiMcpServer(
+  client: YandexWikiClient,
+  fileSandbox = new FileSandbox(undefined),
+  fileIngress?: { service: FileIngressService; baseUrl: string }
+): McpServer {
   const server = new McpServer(
     {
       name: "yandex-wiki-mcp-server",
@@ -300,6 +305,7 @@ export function createWikiMcpServer(client: YandexWikiClient, fileSandbox = new 
 
   registerAttachmentTools(server, client, fileSandbox);
   registerUploadSessionTools(server, client, fileSandbox);
+  registerFileIngressTool(server, fileIngress?.service, fileIngress?.baseUrl);
 
   return server;
 }

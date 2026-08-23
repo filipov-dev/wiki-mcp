@@ -34,6 +34,9 @@ x-mcp-tools:
     binary-output: base64-or-sandbox-path
   - name: wiki_delete_attachment
     group: attachments
+  - name: wiki_create_file_ingress
+    group: file-ingress
+    binary-input: direct-http-upload
   - name: wiki_create_upload_session
     group: upload-sessions
   - name: wiki_abort_all_upload_sessions
@@ -154,6 +157,17 @@ paths:
                         type: path
                         path: downloads/manual.pdf
                         overwrite: false
+              createFileIngress:
+                summary: Создание одноразового URL для передачи файла
+                value:
+                  jsonrpc: "2.0"
+                  id: 6
+                  method: tools/call
+                  params:
+                    name: wiki_create_file_ingress
+                    arguments:
+                      file_name: report.pdf
+                      file_size: 12345
       responses:
         "200":
           description: JSON-RPC ответ MCP.
@@ -184,6 +198,52 @@ paths:
       responses:
         "405":
           description: Method not allowed.
+  /file-ingress/{token}:
+    put:
+      operationId: putFileIngress
+      summary: Передать файл по одноразовому URL
+      description: |
+        Потоково сохраняет файл в WIKI_FILES_ROOT. URL создается через
+        `wiki_create_file_ingress`, действует 10 минут и принимается один раз.
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "201":
+          description: Файл сохранен.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [path, size]
+                properties:
+                  path:
+                    type: string
+                    description: Относительный путь внутри WIKI_FILES_ROOT.
+                  size:
+                    type: integer
+                    minimum: 1
+        "400":
+          description: Фактический размер файла не совпал с заявленным.
+        "410":
+          description: Одноразовый URL истек или уже использован.
+        "415":
+          description: Требуется Content-Type application/octet-stream.
+        "500":
+          description: Не удалось сохранить файл.
+        "503":
+          description: WIKI_FILES_ROOT недоступен.
 components:
   schemas:
     JsonRpcRequest:

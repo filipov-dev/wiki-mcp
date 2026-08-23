@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FileSandbox } from "../src/fileSandbox.js";
+import { FileIngressManager } from "../src/fileIngress.js";
 import { createWikiMcpServer } from "../src/tools.js";
+import type { FileIngressService } from "../src/tools/fileIngress.js";
 import { YandexWikiClient } from "../src/yandexWikiClient.js";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -17,7 +19,8 @@ afterEach(async () => {
 
 async function createTestClient(
   fetchImpl: typeof fetch = async () => Response.json({ ok: true }),
-  filesRoot?: string
+  filesRoot?: string,
+  fileIngress?: { service: FileIngressService; baseUrl: string }
 ) {
   const wikiClient = new YandexWikiClient({
     baseUrl: "https://api.wiki.yandex.net/v1",
@@ -27,7 +30,7 @@ async function createTestClient(
     orgType: "org360",
     fetchImpl
   });
-  const server = createWikiMcpServer(wikiClient, new FileSandbox(filesRoot));
+  const server = createWikiMcpServer(wikiClient, new FileSandbox(filesRoot), fileIngress);
   const client = new Client({ name: "test-client", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
@@ -54,7 +57,7 @@ function readToolJson(result: Awaited<ReturnType<Client["callTool"]>>): unknown 
 }
 
 describe("attachment и upload-session tools", () => {
-  it("регистрирует 11 типизированных tools", async () => {
+  it("регистрирует типизированные tools для файлов", async () => {
     const client = await createTestClient();
 
     const { tools } = await client.listTools();
@@ -72,9 +75,29 @@ describe("attachment и upload-session tools", () => {
         "wiki_get_upload_session",
         "wiki_upload_file_part",
         "wiki_finish_upload_session",
-        "wiki_abort_upload_session"
+        "wiki_abort_upload_session",
+        "wiki_create_file_ingress"
       ])
     );
+  });
+
+  it("создает одноразовый URL для прямой передачи файла", async () => {
+    const root = await createTempDirectory("wiki-files-root-");
+    const client = await createTestClient(undefined, root, {
+      service: new FileIngressManager(root),
+      baseUrl: "http://localhost:9904"
+    });
+
+    const result = await client.callTool({
+      name: "wiki_create_file_ingress",
+      arguments: { file_name: "report.pdf", file_size: 5 }
+    });
+    const payload = readToolJson(result) as Record<string, unknown>;
+
+    expect(result.isError).not.toBe(true);
+    expect(payload.upload_url).toMatch(/^http:\/\/localhost:9904\/file-ingress\/[0-9a-f-]+$/);
+    expect(payload.path).toMatch(/^ingress\/[0-9a-f-]+\/report\.pdf$/);
+    expect(payload.expires_at).toEqual(expect.any(String));
   });
 
   it("маршрутизирует список, прикрепление и удаление вложений", async () => {

@@ -4,6 +4,7 @@ HTTP endpoint:
 
 - `GET /health` — проверка готовности сервера.
 - `POST /mcp` — MCP Streamable HTTP endpoint.
+- `PUT /file-ingress/{token}` — одноразовая потоковая передача файла в `WIKI_FILES_ROOT`.
 - `GET /mcp`, `DELETE /mcp` — возвращают `405 Method not allowed`, потому что сервер работает в stateless Streamable HTTP режиме.
 
 ## Авторизация к Yandex Wiki
@@ -131,6 +132,38 @@ Tools загрузки и скачивания используют discriminate
 - `{ "type": "path", "path": "relative/file.bin", ... }` — относительный путь внутри `WIKI_FILES_ROOT`.
 
 Path-режим отключен, если `WIKI_FILES_ROOT` не задан. Абсолютные пути, сегменты `..`, выход через symlink и неявная перезапись существующего файла запрещены. Абсолютный путь корня не возвращается в MCP-ответах и ошибках.
+
+### `wiki_create_file_ingress`
+
+Создает одноразовый HTTP URL, через который агент может передать файл из своей песочницы напрямую в `WIKI_FILES_ROOT`, не помещая binary/base64 в MCP-аргументы.
+
+Параметры:
+
+- `file_name` string, обязательно; только имя без каталогов.
+- `file_size` positive safe integer, обязательно; точный размер в байтах, не более 256 МиБ.
+
+Ответ содержит `upload_url`, `upload_method=PUT`, обязательный заголовок `upload_headers`, относительный `path` сохраненного файла и `expires_at`. URL действует 10 минут и принимается один раз.
+
+После получения ответа агент выполняет внутри своей песочницы:
+
+```bash
+curl --fail --silent --show-error \
+  --request PUT \
+  --header 'Content-Type: application/octet-stream' \
+  --upload-file '/sandbox/path/report.pdf' \
+  '<UPLOAD_URL>'
+```
+
+Успешный endpoint возвращает `201`:
+
+```json
+{
+  "path": "ingress/00000000-0000-4000-8000-000000000000/report.pdf",
+  "size": 12345
+}
+```
+
+Полученный `path` используйте в `wiki_upload_file_part` с `source.type=path`. Для файла до 16 МиБ достаточно одной части с `part_number=1` и `is_last_part=true`. Для большего файла используйте `offset` и `length`, не более 16 МиБ на часть.
 
 Download tools возвращают:
 
