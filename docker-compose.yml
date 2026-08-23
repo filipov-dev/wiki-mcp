@@ -15,6 +15,9 @@ services:
       YANDEX_WIKI_ORG_ID: ${YANDEX_WIKI_ORG_ID:-}
       YANDEX_WIKI_ORG_TYPE: ${YANDEX_WIKI_ORG_TYPE:-org360}
       YANDEX_WIKI_TOKEN: ${YANDEX_WIKI_TOKEN:-}
+      WIKI_FILES_ROOT: /data/wiki-files
     ports:
       - "${EXTERNAL_PORT:-3000}:3000"
+    volumes:
+      - ./wiki-files:/data/wiki-files
     restart: unless-stopped

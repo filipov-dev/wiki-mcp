@@ -6,6 +6,7 @@ node_modules/
 dist/
 coverage/
 *.tsbuildinfo
+wiki-files/
 
 # Секреты и локальные env-файлы.
 .env

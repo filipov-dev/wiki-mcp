@@ -15,6 +15,18 @@ export interface YandexWikiClientOptions {
 export interface WikiRequestOptions {
   query?: Record<string, QueryValue>;
   body?: unknown;
+  responseType?: "auto" | "json" | "binary";
+}
+
+export interface WikiBinaryRequestBody {
+  type: "binary";
+  value: Uint8Array;
+  contentType: string;
+}
+
+export interface WikiBinaryResponse {
+  data: Uint8Array;
+  contentType: string | null;
 }
 
 export class YandexWikiError extends Error {
@@ -46,14 +58,27 @@ export class YandexWikiClient {
     requestOptions: WikiRequestOptions = {}
   ): Promise<T> {
     const url = this.buildUrl(path, requestOptions.query);
-    const body = requestOptions.body === undefined ? undefined : JSON.stringify(requestOptions.body);
+    const binaryBody = isBinaryRequestBody(requestOptions.body) ? requestOptions.body : undefined;
+    const body =
+      requestOptions.body === undefined
+        ? undefined
+        : binaryBody === undefined
+          ? JSON.stringify(requestOptions.body)
+          : binaryBody.value;
     const response = await this.fetchImpl(url, {
       method,
-      headers: this.buildHeaders(body !== undefined),
+      headers: this.buildHeaders(
+        body !== undefined && binaryBody === undefined,
+        binaryBody?.contentType,
+        requestOptions.responseType
+      ),
       body
     });
 
-    const responseBody = await readResponseBody(response);
+    const responseBody =
+      response.ok && requestOptions.responseType === "binary"
+        ? await readBinaryResponse(response)
+        : await readResponseBody(response);
 
     if (!response.ok) {
       throw new YandexWikiError(response.status, response.statusText, responseBody);
@@ -62,9 +87,13 @@ export class YandexWikiClient {
     return responseBody as T;
   }
 
-  public buildHeaders(hasJsonBody: boolean): Headers {
+  public buildHeaders(
+    hasJsonBody: boolean,
+    binaryContentType?: string,
+    responseType: WikiRequestOptions["responseType"] = "auto"
+  ): Headers {
     const headers = new Headers({
-      Accept: "application/json",
+      Accept: responseType === "binary" ? "application/octet-stream" : "application/json",
       Authorization: `${this.options.authType === "oauth" ? "OAuth" : "Bearer"} ${this.options.token}`
     });
 
@@ -74,6 +103,8 @@ export class YandexWikiClient {
 
     if (hasJsonBody) {
       headers.set("Content-Type", "application/json");
+    } else if (binaryContentType !== undefined) {
+      headers.set("Content-Type", binaryContentType);
     }
 
     return headers;
@@ -91,6 +122,22 @@ export class YandexWikiClient {
 
     return url;
   }
+}
+
+function isBinaryRequestBody(body: unknown): body is WikiBinaryRequestBody {
+  if (typeof body !== "object" || body === null) {
+    return false;
+  }
+
+  const candidate = body as Partial<WikiBinaryRequestBody>;
+  return candidate.type === "binary" && candidate.value instanceof Uint8Array && typeof candidate.contentType === "string";
+}
+
+async function readBinaryResponse(response: Response): Promise<WikiBinaryResponse> {
+  return {
+    data: new Uint8Array(await response.arrayBuffer()),
+    contentType: response.headers.get("content-type")
+  };
 }
 
 async function readResponseBody(response: Response): Promise<unknown> {

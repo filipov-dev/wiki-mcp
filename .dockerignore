@@ -3,5 +3,6 @@ dist
 .git
 .env
 coverage
+wiki-files
 .DS_Store
 *.log

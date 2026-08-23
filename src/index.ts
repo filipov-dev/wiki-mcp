@@ -3,6 +3,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import cors from "cors";
 import express from "express";
 import { readConfig } from "./config.js";
+import { FileSandbox } from "./fileSandbox.js";
+import { FileIngressManager, registerFileIngressRoute } from "./fileIngress.js";
 import { createWikiMcpServer } from "./tools.js";
 import { YandexWikiClient } from "./yandexWikiClient.js";
 
@@ -15,13 +17,20 @@ const wikiClient = new YandexWikiClient({
   orgId: config.yandexWikiOrgId,
   orgType: config.yandexWikiOrgType
 });
+const fileSandbox = new FileSandbox(config.wikiFilesRoot);
+const fileIngressManager =
+  config.wikiFilesRoot === undefined ? undefined : new FileIngressManager(config.wikiFilesRoot);
 
 // createMcpExpressApp включает защиту от DNS rebinding для localhost.
 // В Docker мы биндимся на 0.0.0.0, поэтому CORS/Host нужно ограничивать
 // уже на уровне окружения и сетевого доступа к compose service.
 const app = createMcpExpressApp({ host: config.host });
 app.use(cors());
-app.use(express.json({ limit: "4mb" }));
+app.use(express.json({ limit: "24mb" }));
+
+if (fileIngressManager !== undefined) {
+  registerFileIngressRoute(app, fileIngressManager);
+}
 
 app.get("/health", (_req, res) => {
   res.json({
@@ -32,7 +41,17 @@ app.get("/health", (_req, res) => {
 });
 
 app.post(config.mcpPath, async (req, res) => {
-  const server = createWikiMcpServer(wikiClient);
+  const requestHost = req.get("host") ?? `localhost:${config.port}`;
+  const server = createWikiMcpServer(
+    wikiClient,
+    fileSandbox,
+    fileIngressManager === undefined
+      ? undefined
+      : {
+          service: fileIngressManager,
+          baseUrl: `${req.protocol}://${requestHost}`
+        }
+  );
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined
   });

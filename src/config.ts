@@ -8,7 +8,8 @@ const configSchema = z.object({
   yandexWikiToken: z.string().min(1, "YANDEX_WIKI_TOKEN обязателен"),
   yandexWikiAuthType: z.enum(["oauth", "iam"]).default("oauth"),
   yandexWikiOrgId: z.string().min(1, "YANDEX_WIKI_ORG_ID обязателен"),
-  yandexWikiOrgType: z.enum(["org360", "cloud"]).default("org360")
+  yandexWikiOrgType: z.enum(["org360", "cloud"]).default("org360"),
+  wikiFilesRoot: z.string().min(1).optional()
 });
 
 export type AppConfig = z.infer<typeof configSchema>;
@@ -24,6 +25,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     yandexWikiToken: env.YANDEX_WIKI_TOKEN,
     yandexWikiAuthType: env.YANDEX_WIKI_AUTH_TYPE,
     yandexWikiOrgId: env.YANDEX_WIKI_ORG_ID,
-    yandexWikiOrgType: env.YANDEX_WIKI_ORG_TYPE
+    yandexWikiOrgType: env.YANDEX_WIKI_ORG_TYPE,
+    wikiFilesRoot: env.WIKI_FILES_ROOT || undefined
   });
 }

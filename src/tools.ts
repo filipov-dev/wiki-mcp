@@ -1,6 +1,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v4";
-import { formatYandexWikiError, type QueryValue, type YandexWikiClient } from "./yandexWikiClient.js";
+import { FileSandbox } from "./fileSandbox.js";
+import { registerAttachmentTools } from "./tools/attachments.js";
+import { registerFileIngressTool, type FileIngressService } from "./tools/fileIngress.js";
+import { runWikiCall } from "./tools/shared.js";
+import { registerUploadSessionTools } from "./tools/uploadSessions.js";
+import { type QueryValue, type YandexWikiClient } from "./yandexWikiClient.js";
 
 const fieldsSchema = z
   .array(z.enum(["attributes", "breadcrumbs", "content", "redirect"]))
@@ -14,34 +19,11 @@ function fieldsToQuery(fields: string[] | undefined): string | undefined {
   return fields?.join(",");
 }
 
-function jsonResult(payload: unknown) {
-  return {
-    content: [
-      {
-        type: "text" as const,
-        text: JSON.stringify(payload, null, 2)
-      }
-    ]
-  };
-}
-
-async function runWikiCall(action: () => Promise<unknown>) {
-  try {
-    return jsonResult(await action());
-  } catch (error) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text" as const,
-          text: formatYandexWikiError(error)
-        }
-      ]
-    };
-  }
-}
-
-export function createWikiMcpServer(client: YandexWikiClient): McpServer {
+export function createWikiMcpServer(
+  client: YandexWikiClient,
+  fileSandbox = new FileSandbox(undefined),
+  fileIngress?: { service: FileIngressService; baseUrl: string }
+): McpServer {
   const server = new McpServer(
     {
       name: "yandex-wiki-mcp-server",
@@ -301,7 +283,7 @@ export function createWikiMcpServer(client: YandexWikiClient): McpServer {
     {
       title: "Произвольный запрос к Yandex Wiki API",
       description:
-        "Выполняет относительный запрос к Public API. Используйте для разделов, для которых еще нет typed tool: комментарии, файлы, ресурсы, таблицы, пользователи, операции.",
+        "Выполняет относительный JSON-запрос к Public API. Используйте для разделов, для которых еще нет typed tool: комментарии, ресурсы, таблицы, пользователи, операции.",
       inputSchema: {
         method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
         path: z
@@ -320,6 +302,10 @@ export function createWikiMcpServer(client: YandexWikiClient): McpServer {
         })
       )
   );
+
+  registerAttachmentTools(server, client, fileSandbox);
+  registerUploadSessionTools(server, client, fileSandbox);
+  registerFileIngressTool(server, fileIngress?.service, fileIngress?.baseUrl);
 
   return server;
 }
