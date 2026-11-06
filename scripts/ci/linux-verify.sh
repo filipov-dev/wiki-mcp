@@ -13,9 +13,11 @@ if ! command -v shellcheck >/dev/null 2>&1; then
 fi
 shellcheck --version | sed -n 2p
 # -S warning: замечания уровня info различаются между версиями shellcheck.
-# Скрипты для Alpine и Debian slim — POSIX sh, поэтому -s sh.
-shellcheck -S warning -s sh scripts/ci/musl-smoke.sh
-shellcheck -S warning scripts/ci/linux-verify.sh scripts/ci/macos-build.sh scripts/release/*.sh
+# Скрипты для Alpine и Debian slim и install.sh (его исполняет пользовательский
+# sh: dash, busybox) — POSIX sh, поэтому -s sh.
+shellcheck -S warning -s sh install.sh scripts/ci/musl-smoke.sh scripts/ci/install-test.sh
+shellcheck -S warning scripts/ci/linux-verify.sh scripts/ci/macos-build.sh scripts/ci/install-fixture.sh \
+  scripts/release/*.sh
 
 echo "==> python3: объединённая спецификация совпадает с пересборкой"
 if ! command -v python3 >/dev/null 2>&1; then

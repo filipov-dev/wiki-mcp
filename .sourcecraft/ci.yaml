@@ -1,7 +1,10 @@
 # CI для wiki-mcp-server.
 # PR и push в main: проверки Rust на Linux, статическая сборка под Linux (musl)
-# с запуском в Alpine и Debian slim и пробная сборка universal-бинарника на
-# self-hosted macOS-раннере (workflow verify).
+# с запуском в Alpine и Debian slim, проверка install.sh и пробная сборка
+# universal-бинарника на self-hosted macOS-раннере (workflow verify).
+# Статическая сборка под aarch64 в verify не идёт: тот же тулчейн и Zig, что
+# у x86_64, запустить бинарник на раннере нельзя, а релиз собирает её сам
+# (release-linux-aarch64).
 #
 # Все задачи идут на self-hosted раннерах, общих с другими проектами, облачная
 # квота не тратится: Linux — парк [ "self-hosted", "fast" ] (два раннера, по
@@ -13,6 +16,61 @@
 # Нагрузка: один прогон verify — две Linux-задачи и одна macOS. Не держите в
 # очереди больше одного прогона: один push на PR, без лишних коммитов слияния.
 # SourceCraft CI читает этот файл только из main.
+#
+# sign-check: ручная проверка подписи Developer ID и нотаризации
+# (scripts/release/macos-sign.sh). Workflow не указан в `on`, поэтому PR и push
+# его не запускают; старт только вручную или через API:
+#   POST /repos/filipov-dev/wiki-mcp-server/cicd/runs
+#   {"workflows":[{"name":"sign-check"}]}
+# Секреты репозитория: MACOS_DEVID_P12_BASE64, MACOS_DEVID_P12_PASSWORD,
+# APPLE_NOTARY_KEY_P8_BASE64, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID.
+# Они передаются только в куб подписи, сборка (build.rs зависимостей) их не видит.
+#
+# Тег v*: workflow release. verify на теги не запускается: тег ставится на
+# коммит main, который уже прошёл verify при push в main. Тег ставит владелец,
+# CI тегов не создаёт (версию поднимает scripts/release/bump-version.sh).
+# Перед первым релизом подпись и нотаризацию проверяет ручной sign-check.
+#   release-source   тег = версия workspace; код релиза -> публичный репозиторий
+#                    filipov-dev/wiki-mcp (scripts/release/sync-public.sh,
+#                    белый список и проверки — export-public.sh);
+#                    черновик релиза там же (publish-release.sh --prepare).
+#   release-linux-x86_64, release-linux-aarch64, release-macos
+#   (needs: release-source)
+#                    сборка (Linux — статическая, musl, cargo-zigbuild:
+#                    scripts/release/musl-build.sh), архив
+#                    wiki-mcp-<tag>-<platform>.tar.gz и его загрузка
+#                    в черновик; macOS — с подписью Developer ID и
+#                    нотаризацией. SHA-256 архива — в outputs задачи.
+#   release-publish  (needs: три сборки) SHA256SUMS из outputs, проверка ассетов,
+#                    описание и публикация релиза.
+#   release-tap      (needs: release-publish) формула Formula/wiki-mcp.rb в
+#                    публичном tap filipov-dev/homebrew-tap (scripts/release/update-tap.sh):
+#                    ссылки на архивы — постоянные адреса вложений сайта; перед
+#                    коммитом каждый архив скачивается без токена и сверяется с
+#                    SHA256SUMS. Tap общий с другими инструментами: другие файлы
+#                    не трогаются, README.md создаётся, только если его нет. Затем
+#                    установочный скрипт: ветка install публичного репозитория
+#                    filipov-dev/wiki-mcp, в ней только install.sh со
+#                    встроенным списком релизов (scripts/release/update-installer.sh,
+#                    адреса и суммы — из update-tap.sh --assets-out). Пользователь
+#                    берёт его по постоянному анонимному адресу tar.gz ветки:
+#                    curl -fsSL https://codeload.sourcecraft.tech/filipov-dev/wiki-mcp/tarball/refs/heads/install | tar -xzO | sh
+# Windows в релизе нет (отдельная задача). Архивы между задачами не передаются:
+# артефакты SourceCraft CI только хранятся для скачивания, а outputs задач
+# ограничены 1 МБ. Поэтому каждая сборка сама грузит свой архив в черновик,
+# а в задачу публикации приходят только суммы.
+# Секрет PUBLIC_REPO_TOKEN — персональный токен с ролью maintainer только на
+# репозиториях filipov-dev/wiki-mcp и filipov-dev/homebrew-tap: push кода
+# и тега (sync-public.sh), релизы (роль developer создавать релизы не может),
+# push формулы в tap и чтение релиза через API (update-tap.sh, переменная
+# TAP_REPO_TOKEN), push ветки install (update-installer.sh). Чтобы выдать tap
+# отдельный токен, достаточно поменять секрет в кубе update-tap.
+#
+# tap-sync: ручное обновление формулы в tap и ветки install для последнего
+# опубликованного релиза скриптами из main, без пересборки релиза (например,
+# после правки update-tap.sh). Как sign-check, в `on` не указан:
+#   POST /repos/filipov-dev/wiki-mcp-server/cicd/runs
+#   {"workflows":[{"name":"tap-sync"}]}
 
 on:
   push:
@@ -22,6 +80,12 @@ on:
         branches:
           - main
       skip_on_pull_request: true
+    # tags нельзя сочетать с branches в одном filter — отдельное событие.
+    - workflows:
+        - release
+      filter:
+        tags:
+          - "v*"
   pull_request:
     - workflows:
         - verify
@@ -36,6 +100,169 @@ workflows:
       - verify-linux
       - verify-linux-musl-x86_64
       - build-macos
+
+  # needs и outputs работают только для задач, описанных внутри workflow.
+  release:
+    settings:
+      max_cube_duration: 60m
+    tasks:
+      - name: release-source
+        runs_on: [ "self-hosted", "fast" ]
+        cubes:
+          # buildpack-deps:*-scm: git, curl, ca-certificates и tar уже в образе.
+          - name: check-version
+            image: docker.io/library/buildpack-deps:bookworm-scm
+            script:
+              - bash scripts/release/check-version.sh "$SOURCECRAFT_COMMIT_REF_NAME"
+          # Спецификация (crates/wiki-api/spec/) публикуется целиком: она нужна
+          # для сборки (scripts/release/export-public.sh).
+          - name: sync-public-repo
+            image: docker.io/library/buildpack-deps:bookworm-scm
+            env:
+              CI: "true"
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              - bash scripts/release/sync-public.sh "$SOURCECRAFT_COMMIT_REF_NAME"
+          - name: prepare-release-draft
+            image: docker.io/library/buildpack-deps:bookworm-scm
+            env:
+              CI: "true"
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" --prepare
+
+      - name: release-linux-x86_64
+        runs_on: [ "self-hosted", "fast" ]
+        needs: [release-source]
+        outputs:
+          SHA256: ${{ cubes.build-and-upload.outputs.SHA256 }}
+        cubes:
+          - name: build-and-upload
+            image: docker.io/library/rust:1.99.1-bookworm
+            env:
+              CI: "true"
+              CARGO_TERM_COLOR: never
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              - bash scripts/release/linux-build.sh "$SOURCECRAFT_COMMIT_REF_NAME" x86_64 target/dist-linux-x86_64
+              - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-linux-x86_64 --no-publish
+
+      - name: release-linux-aarch64
+        runs_on: [ "self-hosted", "fast" ]
+        needs: [release-source]
+        outputs:
+          SHA256: ${{ cubes.build-and-upload.outputs.SHA256 }}
+        cubes:
+          # Кросс-сборка в x86_64-образе: Zig как C-компилятор и линкер (musl-build.sh).
+          - name: build-and-upload
+            image: docker.io/library/rust:1.99.1-bookworm
+            env:
+              CI: "true"
+              CARGO_TERM_COLOR: never
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              - bash scripts/release/linux-build.sh "$SOURCECRAFT_COMMIT_REF_NAME" aarch64 target/dist-linux-aarch64
+              - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-linux-aarch64 --no-publish
+
+      - name: release-macos
+        needs: [release-source]
+        runs_on: [ "self-hosted", "macos" ]
+        outputs:
+          SHA256: ${{ cubes.package-and-upload.outputs.SHA256 }}
+        cubes:
+          - name: universal-binary
+            env:
+              CI: "true"
+              CARGO_TERM_COLOR: never
+              # Релизный бинарник без символов; подпись ставится после strip.
+              CARGO_PROFILE_RELEASE_STRIP: symbols
+            script:
+              - bash scripts/ci/macos-build.sh
+          # Нативные кубы одной задачи работают в общем окружении раннера:
+          # бинарник из предыдущего куба остаётся на месте.
+          - name: sign-and-notarize
+            env:
+              CI: "true"
+              MACOS_DEVID_P12_BASE64: ${{ secrets.MACOS_DEVID_P12_BASE64 }}
+              MACOS_DEVID_P12_PASSWORD: ${{ secrets.MACOS_DEVID_P12_PASSWORD }}
+              APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+              APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+              APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+            script:
+              - bash scripts/release/macos-sign.sh target/universal-apple-darwin/release/wiki-mcp --notarize
+          - name: package-and-upload
+            env:
+              CI: "true"
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              # На self-hosted раннере может остаться каталог прошлого запуска.
+              - rm -rf target/dist-macos
+              - bash scripts/release/package.sh "$SOURCECRAFT_COMMIT_REF_NAME" macos-universal target/universal-apple-darwin/release/wiki-mcp target/dist-macos
+              - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-macos --no-publish
+
+      - name: release-publish
+        runs_on: [ "self-hosted", "fast" ]
+        needs: [release-linux-x86_64, release-linux-aarch64, release-macos]
+        cubes:
+          - name: publish
+            image: docker.io/library/buildpack-deps:bookworm-scm
+            env:
+              CI: "true"
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              SHA256_LINUX_X86_64: ${{ tasks.release-linux-x86_64.outputs.SHA256 }}
+              SHA256_LINUX_AARCH64: ${{ tasks.release-linux-aarch64.outputs.SHA256 }}
+              SHA256_MACOS_UNIVERSAL: ${{ tasks.release-macos.outputs.SHA256 }}
+            script:
+              - bash scripts/release/write-checksums.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-sums "linux-x86_64=$SHA256_LINUX_X86_64" "linux-aarch64=$SHA256_LINUX_AARCH64" "macos-universal=$SHA256_MACOS_UNIVERSAL"
+              - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-sums
+
+      # Релиз к этому моменту опубликован, сбой здесь его не откатывает.
+      # update-tap.sh и update-installer.sh идемпотентны: повтор с готовой
+      # формулой и списком релизов ничего не меняет.
+      - name: release-tap
+        runs_on: [ "self-hosted", "fast" ]
+        needs: [release-publish]
+        cubes:
+          # buildpack-deps:*-scm: git и curl уже в образе, jq скрипт ставит сам.
+          - name: update-tap
+            image: docker.io/library/buildpack-deps:bookworm-scm
+            env:
+              CI: "true"
+              TAP_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              - bash scripts/release/update-tap.sh "$SOURCECRAFT_COMMIT_REF_NAME" --assets-out target/release-assets/assets.txt
+          # Адреса архивов — из предыдущего куба (общий рабочий каталог).
+          - name: update-installer
+            image: docker.io/library/buildpack-deps:bookworm-scm
+            env:
+              CI: "true"
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              - bash scripts/release/update-installer.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/release-assets/assets.txt
+
+  sign-check:
+    settings:
+      max_cube_duration: 60m
+    tasks:
+      - sign-check
+
+  tap-sync:
+    tasks:
+      - name: tap-sync
+        runs_on: [ "self-hosted", "fast" ]
+        cubes:
+          - name: update-tap
+            image: docker.io/library/buildpack-deps:bookworm-scm
+            env:
+              CI: "true"
+              TAP_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              - DEBIAN_FRONTEND=noninteractive apt-get update -qq
+              - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends jq >/dev/null
+              - TAG="$(bash scripts/release/latest-tag.sh)"
+              - bash scripts/release/update-tap.sh "$TAG" --assets-out target/release-assets/assets.txt
+              - bash scripts/release/update-installer.sh "$TAG" target/release-assets/assets.txt
 
 tasks:
   - name: verify-linux
@@ -62,6 +289,9 @@ tasks:
           CARGO_TERM_COLOR: never
         script:
           - bash scripts/release/musl-build.sh x86_64 target/musl-smoke
+          # Локальный «релиз» для install.sh: архив, SHA256SUMS и ветка install
+          # локального bare-репозитория после update-installer.sh.
+          - bash scripts/ci/install-fixture.sh target/musl-smoke/wiki-mcp linux-x86_64 target/install-fixture
       - name: alpine
         image: docker.io/library/alpine:3.22
         script:
@@ -70,6 +300,20 @@ tasks:
         image: docker.io/library/debian:bookworm-slim
         script:
           - sh scripts/ci/musl-smoke.sh target/musl-smoke/wiki-mcp
+      # install.sh через `tar -xzO | sh` без сети (адреса file://). В Alpine
+      # скачивает busybox wget. В Debian slim нет ни curl, ни wget: сначала
+      # проверяется понятная ошибка (код 3 у install-test.sh), затем curl.
+      - name: install-alpine
+        image: docker.io/library/alpine:3.22
+        script:
+          - sh scripts/ci/install-test.sh target/install-fixture
+      - name: install-debian-slim
+        image: docker.io/library/debian:bookworm-slim
+        script:
+          - sh scripts/ci/install-test.sh target/install-fixture || test $? -eq 3
+          - DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl >/dev/null
+          - sh scripts/ci/install-test.sh target/install-fixture
 
   - name: build-macos
     runs_on: [ "self-hosted", "macos" ]
@@ -80,3 +324,40 @@ tasks:
           CARGO_TERM_COLOR: never
         script:
           - bash scripts/ci/macos-build.sh
+      # install.sh на macOS (curl, shasum, bsdtar) с только что собранным бинарником.
+      - name: install-script
+        script:
+          - bash scripts/ci/install-fixture.sh target/universal-apple-darwin/release/wiki-mcp macos-universal target/install-fixture-macos
+          - sh scripts/ci/install-test.sh target/install-fixture-macos
+
+  - name: sign-check
+    runs_on: [ "self-hosted", "macos" ]
+    cubes:
+      - name: universal-binary
+        env:
+          CI: "true"
+          CARGO_TERM_COLOR: never
+          # Как в релизе: бинарник без символов, подпись ставится после strip.
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        script:
+          - bash scripts/ci/macos-build.sh
+      # Нативные кубы одной задачи работают в общем окружении раннера:
+      # бинарник из предыдущего куба остаётся на месте.
+      - name: sign-and-notarize
+        env:
+          CI: "true"
+          MACOS_DEVID_P12_BASE64: ${{ secrets.MACOS_DEVID_P12_BASE64 }}
+          MACOS_DEVID_P12_PASSWORD: ${{ secrets.MACOS_DEVID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        script:
+          - bash scripts/release/macos-sign.sh target/universal-apple-darwin/release/wiki-mcp --notarize
+          - rm -rf target/sign-check
+          - mkdir -p target/sign-check
+          - ditto -c -k --keepParent target/universal-apple-darwin/release/wiki-mcp target/sign-check/wiki-mcp-macos-universal.zip
+        # Подписанный и нотаризованный бинарник — чтобы проверить Gatekeeper
+        # на другом Mac (скачать, распаковать, запустить).
+        artifacts:
+          paths:
+            - target/sign-check/wiki-mcp-macos-universal.zip

@@ -1,0 +1,51 @@
+class WikiMcp < Formula
+  desc "MCP server and CLI for the Yandex Wiki Public API"
+  homepage "https://sourcecraft.dev/filipov-dev/wiki-mcp"
+  version "@VERSION@"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  # One universal archive for Apple silicon and Intel.
+  on_macos do
+    on_arm do
+      url "@MACOS_UNIVERSAL_URL@"
+      sha256 "@MACOS_UNIVERSAL_SHA256@"
+    end
+    on_intel do
+      url "@MACOS_UNIVERSAL_URL@"
+      sha256 "@MACOS_UNIVERSAL_SHA256@"
+    end
+  end
+
+  on_linux do
+    # Static binaries (musl): no runtime dependencies.
+    on_intel do
+      url "@LINUX_X86_64_URL@"
+      sha256 "@LINUX_X86_64_SHA256@"
+    end
+    on_arm do
+      url "@LINUX_AARCH64_URL@"
+      sha256 "@LINUX_AARCH64_SHA256@"
+    end
+  end
+
+  def install
+    bin.install "wiki-mcp"
+  end
+
+  def caveats
+    <<~EOS
+      Register the server in an MCP client, each with its own token profile:
+        wiki-mcp connect claude-code
+        wiki-mcp connect codex
+
+      The Wiki OAuth token is read with hidden input and stored only in the
+      system keychain (Secret Service on Linux). Tools that write or delete data
+      are off by default; see `wiki-mcp connect --help` for the flags that
+      enable them.
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/wiki-mcp --version")
+  end
+end
