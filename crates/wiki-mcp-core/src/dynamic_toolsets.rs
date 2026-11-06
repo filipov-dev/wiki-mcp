@@ -136,7 +136,10 @@ fn tools_by_toolset(registry: &ToolRegistry) -> BTreeMap<&'static str, Vec<&'sta
         }
     }
     for composite in Composite::ALL {
-        if allowed(composite.access(), composite.uses_local_files()) {
+        // Инструменты только для HTTP-режима (`create_upload_url`) серверу с локальными
+        // файлами не нужны.
+        let remote_only = registry.local_files() && composite.remote_only();
+        if allowed(composite.access(), composite.uses_local_files()) && !remote_only {
             map.entry(composite.toolset())
                 .or_default()
                 .push(composite.name());

@@ -14,7 +14,8 @@
 //! [`OperationDef::tool_description`], пояснения про файлы и уровень доступа.
 //!
 //! Составные инструменты ([`crate::composite`]) регистрируются после операций по тем же
-//! правилам: уровень доступа, набор и локальные файлы.
+//! правилам: уровень доступа, набор и локальные файлы. Одноразовый адрес загрузки
+//! ([`crate::CREATE_UPLOAD_URL_TOOL`]), наоборот, регистрируется только в HTTP-режиме.
 //!
 //! Встроенные инструменты [`crate::API_REQUEST_TOOL`] и [`crate::API_SEARCH_TOOL`] регистрируются всегда:
 //! первый сам проверяет уровень доступа каждого запроса, второй только читает таблицу операций.
@@ -258,6 +259,7 @@ impl ToolRegistry {
         self.max_access.allows(composite.access())
             && self.toolset_enabled(composite.toolset())
             && (self.local_files || !composite.uses_local_files())
+            && !(self.local_files && composite.remote_only())
     }
 
     /// Включён ли набор `slug`.
@@ -329,11 +331,12 @@ impl ToolRegistry {
             return Some(reason.clone());
         }
         // У операции есть метод и путь для `api_request`, у составного инструмента — нет.
-        let (access, toolset, local_files, request) = match Composite::find(name) {
+        let (access, toolset, local_files, remote_only, request) = match Composite::find(name) {
             Some(composite) => (
                 composite.access(),
                 composite.toolset(),
                 composite.uses_local_files(),
+                composite.remote_only(),
                 None,
             ),
             None => {
@@ -342,6 +345,7 @@ impl ToolRegistry {
                     op.access,
                     op.toolset,
                     uses_local_files(op),
+                    false,
                     Some(format!("{} {}", op.method.as_str(), op.path)),
                 )
             }
@@ -350,8 +354,18 @@ impl ToolRegistry {
             return Some(format!(
                 "tool `{name}` is not available on this server: it reads or writes a local file, \
                  and this server runs on another machine (HTTP mode) and cannot access the \
-                 agent's files. Ask the user to upload or download the file in Wiki, or to use \
-                 a local (stdio) `wiki-mcp serve`"
+                 agent's files. To attach a file from your machine, use `{upload}` (it needs \
+                 --allow-write); to download one, ask the user to do it in Wiki, or to use a \
+                 local (stdio) `wiki-mcp serve`",
+                upload = crate::CREATE_UPLOAD_URL_TOOL,
+            ));
+        }
+        if self.local_files && remote_only {
+            return Some(format!(
+                "tool `{name}` is available only on a remote server (`wiki-mcp serve --http`); \
+                 this server runs on the agent's machine and reads local files itself: attach \
+                 a file with `{upload}`",
+                upload = crate::UPLOAD_ATTACHMENT_TOOL,
             ));
         }
         if !self.max_access.allows(access) {
@@ -564,7 +578,10 @@ mod tests {
             .count()
             + Composite::ALL
                 .iter()
-                .filter(|c| access.allows(c.access()) && toolsets.contains(&c.toolset()))
+                // Сервер в тестах — на машине агента: адреса загрузки HTTP-режима нет.
+                .filter(|c| {
+                    access.allows(c.access()) && toolsets.contains(&c.toolset()) && !c.remote_only()
+                })
                 .count()
             + BUILTIN
     }
@@ -854,10 +871,22 @@ mod tests {
         let reason = remote.unavailable_reason(UPLOAD_ATTACHMENT_TOOL).unwrap();
         assert!(reason.contains("HTTP mode"), "{reason}");
         assert!(remote.get(WAIT_FOR_OPERATION_TOOL).is_some());
+        // Вместо загрузки с диска — одноразовый адрес загрузки.
+        assert!(remote.get(crate::CREATE_UPLOAD_URL_TOOL).is_some());
         assert_eq!(
             remote.len(),
-            operations().len() - file_tools.len() + 1 + BUILTIN
+            operations().len() - file_tools.len() + 2 + BUILTIN
         );
+        let reason = remote.unavailable_reason("upload_file_part").unwrap();
+        assert!(reason.contains("create_upload_url"), "{reason}");
+        // На машине агента адреса загрузки нет: подсказка ведёт к `upload_attachment`.
+        let local = ToolRegistry::new(&options(AccessLevel::Destructive, all())).unwrap();
+        assert!(local.get(crate::CREATE_UPLOAD_URL_TOOL).is_none());
+        let reason = local
+            .unavailable_reason(crate::CREATE_UPLOAD_URL_TOOL)
+            .unwrap();
+        assert!(reason.contains("serve --http"), "{reason}");
+        assert!(reason.contains(UPLOAD_ATTACHMENT_TOOL), "{reason}");
         for tool in remote.iter() {
             let description = tool.tool.description.as_deref().unwrap_or_default();
             assert!(!description.contains("local file"), "{}", tool.tool.name);

@@ -11,6 +11,8 @@
 #   - без организации — 400 missing_organization;
 #   - initialize и tools/list с фиктивным токеном и организацией отвечают 200,
 #     инструкции — для HTTP-режима, файловых инструментов и save_to нет;
+#   - адрес загрузки файла (/uploads/...): чужой Host — 403, без токена — 401,
+#     неизвестный адрес с фиктивным токеном — 404;
 #   - фиктивные токен и ID организации не возвращаются в ответах.
 # К Wiki API скрипт не обращается: инструменты не вызываются.
 set -eu
@@ -98,6 +100,24 @@ for name in upload_file_part download_attachment download_attachment_by_url down
   fi
 done
 log "    tools/list: $(grep -o '"name":"[a-z0-9_]*"' "$WORK/tools.body" | wc -l | tr -d ' ') инструментов"
+
+log "==> Адрес загрузки файла: 403, 401, 404"
+# Неизвестный одноразовый адрес: идентификатор и секрет нужной длины из нулей.
+UPLOAD="$BASE/uploads/00000000000000000000000000000000/0000000000000000000000000000000000000000000000000000000000000000"
+printf 'smoke' >"$WORK/upload.bin"
+put_upload() {
+  name="$1"
+  shift
+  curl -sS -o "$WORK/$name.body" -D "$WORK/$name.headers" -w '%{http_code}' \
+    -T "$WORK/upload.bin" "$@" "$UPLOAD"
+}
+code="$(put_upload upload-host -H "Authorization: OAuth $TOKEN" -H "X-Org-Id: $ORG" -H 'Host: evil.example')"
+expect upload-host "$code" 403
+code="$(put_upload upload-no-token -H "X-Org-Id: $ORG")"
+expect upload-no-token "$code" 401
+code="$(put_upload upload-unknown -H "Authorization: OAuth $TOKEN" -H "X-Org-Id: $ORG")"
+expect upload-unknown "$code" 404
+grep -q '"not_found"' "$WORK/upload-unknown.body" || die "upload-unknown: неожиданное тело"
 
 log "==> Токен и организация не возвращаются"
 if grep -l -e "$TOKEN" -e "$ORG" "$WORK"/*.body "$WORK"/*.headers 2>/dev/null; then

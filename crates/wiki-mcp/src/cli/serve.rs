@@ -375,7 +375,8 @@ impl HttpSetup {
             FilePolicy::disabled(),
             http_server::token_source(),
         )
-        .map_err(|err| anyhow!(err))?;
+        .map_err(|err| anyhow!(err))?
+        .with_upload_urls(http_server::upload_urls(&self.http)?);
         Ok((server, self.http))
     }
 }

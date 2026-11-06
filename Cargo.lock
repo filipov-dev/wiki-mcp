@@ -3189,6 +3189,7 @@ dependencies = [
 name = "wiki-api"
 version = "0.1.1"
 dependencies = [
+ "bytes",
  "insta",
  "keyring",
  "percent-encoding",
@@ -3211,6 +3212,7 @@ dependencies = [
  "axum",
  "clap",
  "dirs",
+ "futures-util",
  "reqwest",
  "rmcp",
  "rpassword",
@@ -3232,6 +3234,8 @@ dependencies = [
 name = "wiki-mcp-core"
 version = "0.1.1"
 dependencies = [
+ "getrandom 0.4.3",
+ "hmac",
  "jaq-core",
  "jaq-json",
  "jaq-std",
@@ -3240,6 +3244,8 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tempfile",
  "tokio",
  "tracing",

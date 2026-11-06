@@ -18,10 +18,16 @@
 //! Реестр от токена не зависит, поэтому с токенами отдельных запросов наборы переключаются
 //! так же. HTTP-режим сессий не хранит, и динамических наборов в нём нет: там реестр не
 //! меняется, и общая сессия копий сервера ничего не разделяет.
+//!
+//! HTTP-транспорт ещё подключает одноразовые адреса загрузки ([`WikiServer::with_upload_urls`]):
+//! инструмент `create_upload_url` создаёт адрес, а транспорт, приняв на него файл, вызывает
+//! [`WikiServer::upload_stream`] с учётными данными того HTTP-запроса.
 
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, RwLock};
+
+use tokio::io::AsyncRead;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Extensions, Implementation,
@@ -37,7 +43,9 @@ use wiki_api::spec::{AccessLevel, OperationDef};
 use crate::ServerOptions;
 use crate::api_request::prepare;
 use crate::api_search::search;
-use crate::composite::{Composite, UPLOAD_ATTACHMENT_TOOL, WAIT_FOR_OPERATION_TOOL};
+use crate::composite::{
+    CREATE_UPLOAD_URL_TOOL, Composite, UPLOAD_ATTACHMENT_TOOL, WAIT_FOR_OPERATION_TOOL,
+};
 use crate::dynamic_toolsets;
 use crate::error::ToolError;
 use crate::files::FilePolicy;
@@ -46,6 +54,8 @@ use crate::redact::{Redactions, redact_api_error, redact_message, redact_respons
 use crate::registry::{ToolKind, ToolRegistry, access_name};
 use crate::request::build_request;
 use crate::response::{failure, response_text, success};
+use crate::upload::{StreamUploadError, UploadTarget, run_stream};
+use crate::upload_url::{self, UploadUrls};
 
 /// Имя сервера в `initialize`.
 pub const SERVER_NAME: &str = "wiki-mcp";
@@ -97,7 +107,7 @@ pub struct WikiServer {
     session: Arc<Session>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Inner {
     client: ApiClient,
     tokens: TokenSource,
@@ -106,6 +116,8 @@ struct Inner {
     /// Реестр при запуске; с него начинается каждая сессия.
     initial: Arc<ToolRegistry>,
     instructions: String,
+    /// Одноразовые адреса загрузки HTTP-транспорта; `None` — их нет (stdio, тесты ядра).
+    uploads: Option<Arc<UploadUrls>>,
 }
 
 /// Изменяемое состояние одной MCP-сессии.
@@ -177,8 +189,21 @@ impl WikiServer {
                 files,
                 initial: registry,
                 instructions,
+                uploads: None,
             }),
         })
+    }
+
+    /// Подключает одноразовые адреса загрузки ([`crate::CREATE_UPLOAD_URL_TOOL`]). Их создаёт
+    /// HTTP-транспорт и сам принимает на них файлы ([`Self::upload_stream`]).
+    pub fn with_upload_urls(mut self, urls: Arc<UploadUrls>) -> Self {
+        Arc::make_mut(&mut self.inner).uploads = Some(urls);
+        self
+    }
+
+    /// Одноразовые адреса загрузки, если транспорт их подключил.
+    pub fn upload_urls(&self) -> Option<&Arc<UploadUrls>> {
+        self.inner.uploads.as_ref()
     }
 
     /// Тот же сервер с новой сессией: наборы инструментов — как при запуске. Клон
@@ -257,6 +282,23 @@ impl WikiServer {
         };
         let result = match tool.kind {
             ToolKind::Operation(op) => self.call_operation(&client, op, args).await,
+            ToolKind::Composite(Composite::CreateUploadUrl) => {
+                tracing::debug!(tool = name, "одноразовый адрес загрузки");
+                match self.request_auth(extensions) {
+                    Ok(auth) => {
+                        upload_url::run(
+                            self.inner.uploads.as_deref(),
+                            &client,
+                            &self.inner.files,
+                            &auth,
+                            &args,
+                            extensions,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
             ToolKind::Composite(composite) => {
                 tracing::debug!(tool = name, "составной инструмент");
                 composite.call(&client, &self.inner.files, &args).await
@@ -315,27 +357,74 @@ impl WikiServer {
     /// Клиент API с токеном для этого вызова. В HTTP-режиме — копия общего клиента
     /// с токеном текущего запроса; токен живёт только до конца вызова.
     fn client_for(&self, extensions: &Extensions) -> Result<Cow<'_, ApiClient>, ToolError> {
-        let client = &self.inner.client;
         match &self.inner.tokens {
-            TokenSource::Client => Ok(Cow::Borrowed(client)),
+            TokenSource::Client => Ok(Cow::Borrowed(&self.inner.client)),
+            TokenSource::PerRequest(_) => {
+                let auth = self.request_auth(extensions)?;
+                self.client_with(auth).map(Cow::Owned)
+            }
+        }
+    }
+
+    /// Учётные данные вызова: из запроса ([`TokenSource::PerRequest`]) или клиента API.
+    fn request_auth(&self, extensions: &Extensions) -> Result<RequestAuth, ToolError> {
+        match &self.inner.tokens {
+            TokenSource::Client => {
+                let config = self.inner.client.config();
+                let credentials = config
+                    .credentials
+                    .clone()
+                    .ok_or_else(|| ToolError::new("this server has no Wiki token configured"))?;
+                Ok(RequestAuth {
+                    credentials,
+                    org: config.org.clone(),
+                })
+            }
             TokenSource::PerRequest(credentials_of) => {
-                let auth = credentials_of(extensions).ok_or_else(|| {
+                credentials_of(extensions).ok_or_else(|| {
                     ToolError::new(
                         "this request carries no Wiki token: the MCP client must send it in \
                          the `Authorization` HTTP header",
                     )
-                })?;
-                let copy = client
-                    .with_credentials(auth.credentials)
-                    .map_err(|_| ToolError::new("the Wiki token in the request is malformed"))?;
-                let copy = match auth.org {
-                    Some(org) => copy.with_org(org).map_err(|_| {
-                        ToolError::new("the Wiki organization in the request is malformed")
-                    })?,
-                    None => copy,
-                };
-                Ok(Cow::Owned(copy))
+                })
             }
+        }
+    }
+
+    /// Копия общего клиента API с учётными данными `auth`.
+    fn client_with(&self, auth: RequestAuth) -> Result<ApiClient, ToolError> {
+        let copy = self
+            .inner
+            .client
+            .with_credentials(auth.credentials)
+            .map_err(|_| ToolError::new("the Wiki token in the request is malformed"))?;
+        match auth.org {
+            Some(org) => copy
+                .with_org(org)
+                .map_err(|_| ToolError::new("the Wiki organization in the request is malformed")),
+            None => Ok(copy),
+        }
+    }
+
+    /// Загружает файл из потока вложением страницы: то же, что `upload_attachment`, но части
+    /// читаются из `reader` (тело HTTP-запроса на одноразовый адрес). `auth` — учётные данные
+    /// этого HTTP-запроса; транспорт уже сверил их с адресом ([`UploadUrls::redeem`]).
+    ///
+    /// Результат — JSON-ответ прикрепления с `upload`; ответ и текст ошибки — без учётных
+    /// данных, как у инструментов.
+    pub async fn upload_stream(
+        &self,
+        auth: RequestAuth,
+        target: &UploadTarget,
+        reader: &mut (dyn AsyncRead + Unpin + Send),
+    ) -> Result<String, StreamUploadError> {
+        let client = self.client_with(auth).map_err(StreamUploadError::from)?;
+        match run_stream(&client, &self.inner.files, target, reader).await {
+            Ok(value) => Ok(client.scrub_token(value.to_string())),
+            Err(err) => Err(StreamUploadError {
+                failure: err.failure,
+                message: redact_message(&client.scrub_token(err.message)),
+            }),
         }
     }
 
@@ -705,15 +794,25 @@ pub fn server_instructions(
             profile = options.profile.as_deref().unwrap_or("<profile>"),
         )
     } else {
-        "The MCP client sends the user's Wiki token with every request (the `Authorization` \
-         header from its configuration: `OAuth <token>` for an OAuth token, `Bearer <token>` \
-         for a Yandex Cloud IAM token) together with the organization (`X-Org-Id` or \
-         `X-Cloud-Org-Id`, unless the server sets it); the server does not store them. Never \
-         read the token from the client configuration, print it, or pass it to tools, \
-         commands or files. If the API rejects the token (HTTP 401), ask the user to replace \
-         it in the MCP client configuration; if it rejects the organization (HTTP 403), ask \
-         the user to check the organization header there."
-            .to_owned()
+        // Исключение для команды загрузки — только если инструмент зарегистрирован.
+        let exception = if registry.get(CREATE_UPLOAD_URL_TOOL).is_some() {
+            format!(
+                "; the only exception is the `Authorization` header of the `curl` command from \
+                 `{CREATE_UPLOAD_URL_TOOL}`, through the environment variable named there"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "The MCP client sends the user's Wiki token with every request (the `Authorization` \
+             header from its configuration: `OAuth <token>` for an OAuth token, `Bearer \
+             <token>` for a Yandex Cloud IAM token) together with the organization (`X-Org-Id` \
+             or `X-Cloud-Org-Id`, unless the server sets it); the server does not store them. \
+             Never read the token from the client configuration, print it, or pass it to \
+             tools, commands or files{exception}. If the API rejects the token (HTTP 401), ask \
+             the user to replace it in the MCP client configuration; if it rejects the \
+             organization (HTTP 403), ask the user to check the organization header there."
+        )
     };
     let files_line = if options.local_machine {
         format!(
@@ -732,6 +831,17 @@ pub fn server_instructions(
              finish with `abort_upload_session`.\n",
             upload = UPLOAD_ATTACHMENT_TOOL,
             roots = files.describe_roots(),
+        )
+    } else if registry.get(CREATE_UPLOAD_URL_TOOL).is_some() {
+        format!(
+            "- Remote server: this server runs on another machine (HTTP mode) and cannot read \
+             or write files on your machine, so there are no download tools and no file \
+             arguments. To attach a file from your machine to a page, call \
+             `{CREATE_UPLOAD_URL_TOOL}` with the page `idx`, the file name and its exact size \
+             in bytes, then run the returned `curl` command: it sends the file to a one-time \
+             URL of this server, which uploads it to Wiki and attaches it. Never pass file \
+             content (for example base64) in tool arguments. To download a file, ask the user \
+             to do it in Wiki.\n"
         )
     } else {
         "- Remote server: this server runs on another machine (HTTP mode) and cannot read or \

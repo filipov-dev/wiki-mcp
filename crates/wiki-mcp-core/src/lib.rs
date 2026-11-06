@@ -5,8 +5,9 @@
 //! - [`registry`] — какие инструменты регистрируются при заданных [`ServerOptions`];
 //! - [`api_request`] и [`api_search`] — встроенные инструменты: запрос к любому пути API
 //!   в пределах уровня доступа и поиск по операциям;
-//! - [`composite`] — составные инструменты: загрузка файла вложением ([`upload`]) и
-//!   ожидание фоновой операции ([`wait`]);
+//! - [`composite`] — составные инструменты: загрузка файла вложением ([`upload`]),
+//!   ожидание фоновой операции ([`wait`]) и одноразовый адрес загрузки для HTTP-режима
+//!   ([`upload_url`]);
 //! - [`routes`] — сопоставление метода и пути с операциями (уровень доступа `api_request`);
 //! - [`request`] — сборка запроса к API из аргументов инструмента;
 //! - [`response`] — представление ответа API в результате инструмента;
@@ -39,11 +40,14 @@ pub mod routes;
 pub mod server;
 pub mod toolsets;
 pub mod upload;
+pub mod upload_url;
 pub mod wait;
 
 pub use api_request::API_REQUEST_TOOL;
 pub use api_search::API_SEARCH_TOOL;
-pub use composite::{Composite, UPLOAD_ATTACHMENT_TOOL, WAIT_FOR_OPERATION_TOOL};
+pub use composite::{
+    CREATE_UPLOAD_URL_TOOL, Composite, UPLOAD_ATTACHMENT_TOOL, WAIT_FOR_OPERATION_TOOL,
+};
 pub use custom_tools::{CustomTool, CustomToolDef, CustomToolsFile};
 pub use dynamic_toolsets::{DISABLE_TOOLSET_TOOL, ENABLE_TOOLSET_TOOL, LIST_TOOLSETS_TOOL};
 pub use error::ToolError;
@@ -55,6 +59,8 @@ pub use toolsets::{
     ALL_TOOLSETS, Toolset, available_toolsets, default_toolsets, effective_toolsets,
     normalize_toolsets,
 };
+pub use upload::{StreamFailure, StreamUploadError, UploadTarget};
+pub use upload_url::{RedeemError, Redeemed, UPLOAD_PATH, UploadUrlLimits, UploadUrls};
 pub use wiki_api;
 
 use wiki_api::AccessLevel;

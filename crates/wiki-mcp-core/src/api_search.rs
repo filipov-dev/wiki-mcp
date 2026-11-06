@@ -513,6 +513,7 @@ fn composite_entry(composite: Composite, registry: &ToolRegistry, full: bool) ->
             access: composite.access(),
             toolset: composite.toolset(),
             local_files: composite.uses_local_files(),
+            remote_only: composite.remote_only(),
         },
         registry,
     );
@@ -568,6 +569,8 @@ struct Availability {
     access: AccessLevel,
     toolset: &'static str,
     local_files: bool,
+    /// Только для HTTP-режима ([`Composite::remote_only`]).
+    remote_only: bool,
 }
 
 impl Availability {
@@ -577,6 +580,7 @@ impl Availability {
             access: op.access,
             toolset: op.toolset,
             local_files: uses_local_files(op),
+            remote_only: false,
         }
     }
 }
@@ -591,7 +595,14 @@ fn insert_availability(entry: &mut Map<String, Value>, op: Availability, registr
     if !registry.local_files() && op.local_files {
         entry.insert(
             "note".into(),
-            json!("Not available on this server: it reads or writes a local file, and this server runs on another machine (HTTP mode). Ask the user to upload or download the file in Wiki, or to use a local (stdio) `wiki-mcp serve`."),
+            json!("Not available on this server: it reads or writes a local file, and this server runs on another machine (HTTP mode). To attach a file from your machine use `create_upload_url`; to download one, ask the user to do it in Wiki, or to use a local (stdio) `wiki-mcp serve`."),
+        );
+        return;
+    }
+    if registry.local_files() && op.remote_only {
+        entry.insert(
+            "note".into(),
+            json!("Only on a remote server (`wiki-mcp serve --http`). This server runs on your machine: attach a local file with `upload_attachment`."),
         );
         return;
     }
@@ -920,7 +931,19 @@ mod tests {
         }
         // Набор без запроса — все его составные инструменты.
         let result = run(json!({"toolset": "attachments"}), &read).unwrap();
-        assert_eq!(composite_names(&result), ["upload_attachment"]);
+        assert_eq!(
+            composite_names(&result),
+            ["upload_attachment", "create_upload_url"]
+        );
+        // Адрес загрузки на сервере на машине агента не зарегистрирован и не включается
+        // флагом: подсказка ведёт к `upload_attachment`.
+        let url = &result["composite_tools"][1];
+        assert_eq!(url["registered"], false);
+        assert!(url.get("enable_with").is_none(), "{url}");
+        assert!(
+            url["note"].as_str().unwrap().contains("upload_attachment"),
+            "{url}"
+        );
 
         let result = run(json!({"tool_name": "upload_attachment"}), &read).unwrap();
         assert_eq!(result["tool_name"], "upload_attachment");

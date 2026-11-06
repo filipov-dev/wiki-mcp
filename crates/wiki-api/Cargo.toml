@@ -8,6 +8,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# Тело части файла в памяти: повторы запроса не копируют содержимое.
+bytes = "1.12.1"
 # Secret Service в Linux — через zbus (чистый Rust, рантайм async-io, шифрование
 # сессии на Rust): бинарник не линкуется с libdbus и OpenSSL и собирается статически
 # (musl). async-io крутит D-Bus в своём потоке, поэтому синхронный API keyring

@@ -12,8 +12,8 @@
 //!   запроса через [`ApiClient::with_credentials`] (HTTP-режим: токен из запроса агента);
 //! - редиректы выполняются только в пределах того же origin;
 //! - размер тела ответа ограничен `max_response_bytes`, ошибки — [`ERROR_BODY_LIMIT`];
-//! - сырое тело из локального файла или его диапазона ([`RequestBody::File`],
-//!   [`RequestBody::FilePart`]) не больше [`MAX_FILE_BODY_BYTES`];
+//! - сырое тело из локального файла, его диапазона или памяти ([`RequestBody::File`],
+//!   [`RequestBody::FilePart`], [`RequestBody::Bytes`]) не больше [`MAX_FILE_BODY_BYTES`];
 //! - при 429 (и 503 для идемпотентных методов) запрос повторяется с учётом `Retry-After`.
 //!
 //! Разбивка выдачи Wiki API — в теле ответа (`next_cursor`, `prev_cursor`); параметры
@@ -271,6 +271,42 @@ pub enum RequestBody {
         offset: u64,
         len: u64,
     },
+    /// Сырое тело из памяти, отправляется как `application/octet-stream` (часть файла,
+    /// принятого сервером по сети). Размер — от 1 до [`MAX_FILE_BODY_BYTES`] байт, иначе
+    /// [`ApiError::InvalidRequest`]; повторы отправляют то же содержимое без копирования.
+    Bytes(BodyBytes),
+}
+
+/// Байты тела запроса в памяти. `Debug` показывает только размер: содержимое файла не
+/// должно попадать в отладочный вывод.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BodyBytes(bytes::Bytes);
+
+impl BodyBytes {
+    /// Размер, байт.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for BodyBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes::Bytes::from(bytes))
+    }
+}
+
+impl fmt::Debug for BodyBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BodyBytes({} bytes)", self.0.len())
+    }
 }
 
 /// Запрос к API. `path` — относительный путь `/v1/...` с уже подставленными параметрами
@@ -440,7 +476,8 @@ impl ApiError {
 enum PreparedBody {
     Empty,
     Json(Value),
-    Bytes(Vec<u8>),
+    /// `Bytes` клонируется без копирования содержимого: повторы не удваивают память.
+    Bytes(bytes::Bytes),
 }
 
 /// Клиент Wiki API.
@@ -921,9 +958,19 @@ async fn prepare_body(body: &RequestBody) -> Result<PreparedBody, ApiError> {
     Ok(match body {
         RequestBody::Empty => PreparedBody::Empty,
         RequestBody::Json(value) => PreparedBody::Json(normalize_json_body(value.clone())),
-        RequestBody::File(path) => PreparedBody::Bytes(read_file_body(path, None).await?),
+        RequestBody::File(path) => PreparedBody::Bytes(read_file_body(path, None).await?.into()),
         RequestBody::FilePart { path, offset, len } => {
-            PreparedBody::Bytes(read_file_body(path, Some((*offset, *len))).await?)
+            PreparedBody::Bytes(read_file_body(path, Some((*offset, *len))).await?.into())
+        }
+        RequestBody::Bytes(bytes) => {
+            let len = bytes.len() as u64;
+            if len == 0 || len > MAX_FILE_BODY_BYTES {
+                return Err(ApiError::InvalidRequest(format!(
+                    "сырое тело занимает {len} байт, а должно быть от 1 до \
+                     {MAX_FILE_BODY_BYTES} байт"
+                )));
+            }
+            PreparedBody::Bytes(bytes.0.clone())
         }
     })
 }
