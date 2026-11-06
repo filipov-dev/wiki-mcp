@@ -9,7 +9,7 @@
     "/v1/pages": {
       "get": {
         "operationId": "get_page",
-        "summary": "Get Page Details View",
+        "summary": "Получить страницу по адресу",
         "parameters": [
           {
             "in": "query",
@@ -18,7 +18,8 @@
               "title": "Slug",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Адрес страницы относительно корня Вики, например `team/project`. Передайте slug, а не полный URL; ненормализованный slug приводится к нормализованному виду."
           },
           {
             "in": "query",
@@ -28,7 +29,8 @@
               "title": "Raise On Redirect",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true` и у страницы настроено перенаправление, вернуть ошибку с данными исходной и целевой страниц вместо самой страницы."
           },
           {
             "in": "query",
@@ -44,7 +46,8 @@
               ],
               "title": "Revision Id"
             },
-            "required": false
+            "required": false,
+            "description": "Id версии страницы, которую нужно получить. Без параметра — текущая версия; её id приходит в поле `last_revision_id` при `fields=last_revision_id`."
           },
           {
             "in": "query",
@@ -60,7 +63,8 @@
               ],
               "title": "Fields"
             },
-            "required": false
+            "required": false,
+            "description": "Дополнительные блоки ответа через запятую: `content`, `attributes`, `breadcrumbs`, `redirect`, `owner`, `access_policy`, `access_lists`, `last_revision_id`. Без параметра возвращаются только `id`, `slug`, `title` и `page_type`."
           }
         ],
         "responses": {
@@ -75,16 +79,19 @@
             }
           }
         },
-        "description": "Возвращает детали страницы\n- `slug` - ненормализованный slug страницы, например users/something/абв\n- `fields` - желаемые дополнительные блоки, через запятую; см. описание формата ответа за деталями\n- `raise_on_redirect` - если на странице установлен редирект, будет взведена ошибка",
+        "description": "Возвращает страницу по адресу (`slug`). Slug — путь относительно корня Вики, например `team/project`: без домена, протокола и косой черты в начале; полный URL не подходит. По умолчанию приходят только `id`, `slug`, `title` и `page_type`: текст страницы и другие блоки запрашивайте через `fields` (например, `fields=content`). Полученный `id` нужен остальным операциям со страницей как `idx`. Старую версию страницы возвращает `revision_id`.",
         "tags": [
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_page_details_view_get_page_details_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__get_page_details"
+        }
       },
       "post": {
         "operationId": "create_page",
-        "summary": "Create Page",
+        "summary": "Создать страницу",
         "parameters": [
           {
             "in": "query",
@@ -100,7 +107,8 @@
               ],
               "title": "Fields"
             },
-            "required": false
+            "required": false,
+            "description": "Дополнительные блоки ответа через запятую: `content`, `attributes`, `breadcrumbs`, `redirect`, `owner`, `access_policy`, `access_lists`, `last_revision_id`. Без параметра возвращаются только `id`, `slug`, `title` и `page_type`."
           },
           {
             "in": "query",
@@ -112,7 +120,7 @@
               "type": "boolean"
             },
             "required": false,
-            "description": "Не отправлять уведомление о создании страницы подписчикам"
+            "description": "Если `true`, не отправлять подписчикам уведомление об изменении."
           }
         ],
         "responses": {
@@ -141,13 +149,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_page_create_view_create_page_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Создаёт страницу по адресу `slug` с названием `title` и необязательным исходным текстом `content` в разметке Вики. Если адрес занят, вернётся ошибка. `access_policy` задаёт режим доступа: `inherited` (как у родительской страницы), `all_staff` (всем сотрудникам, роль в `all_staff_role`) или `custom` (персональные доступы). В ответе — параметры новой страницы; её `id` передавайте как `idx` в другие операции.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__create_page"
+        }
       }
     },
     "/v1/pages/{idx}": {
       "get": {
         "operationId": "get_page_by_id",
-        "summary": "Get Page Details By Id View",
+        "summary": "Получить страницу по id",
         "parameters": [
           {
             "in": "path",
@@ -156,7 +168,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -166,7 +179,8 @@
               "title": "Raise On Redirect",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true` и у страницы настроено перенаправление, вернуть ошибку с данными исходной и целевой страниц вместо самой страницы."
           },
           {
             "in": "query",
@@ -182,7 +196,8 @@
               ],
               "title": "Revision Id"
             },
-            "required": false
+            "required": false,
+            "description": "Id версии страницы, которую нужно получить. Без параметра — текущая версия; её id приходит в поле `last_revision_id` при `fields=last_revision_id`."
           },
           {
             "in": "query",
@@ -198,7 +213,8 @@
               ],
               "title": "Fields"
             },
-            "required": false
+            "required": false,
+            "description": "Дополнительные блоки ответа через запятую: `content`, `attributes`, `breadcrumbs`, `redirect`, `owner`, `access_policy`, `access_lists`, `last_revision_id`. Без параметра возвращаются только `id`, `slug`, `title` и `page_type`."
           }
         ],
         "responses": {
@@ -213,16 +229,19 @@
             }
           }
         },
-        "description": "Возвращает детали страницы:\n- `fields` - желаемые дополнительные блоки, см. описание формата ответа за деталями\n- `follow_redirects` - если на странице установлен редирект, будет совершен редирект на details целевой страницы",
+        "description": "Возвращает страницу по числовому id (`idx`). Как и в `get_page`, по умолчанию приходят только основные поля: текст и другие блоки запрашивайте через `fields` (например, `fields=content,attributes`), старую версию — через `revision_id`.",
         "tags": [
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_page_details_view_get_page_details_by_id_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__get_page_details_by_id"
+        }
       },
       "post": {
         "operationId": "update_page",
-        "summary": "Update Page",
+        "summary": "Изменить страницу",
         "parameters": [
           {
             "in": "path",
@@ -231,7 +250,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -242,7 +262,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "желаемые дополнительные блоки, которые должны вернуться. Смотри описание формата ответа за деталями"
+            "description": "Дополнительные блоки ответа через запятую: `content`, `attributes`, `breadcrumbs`, `redirect`, `owner`, `access_policy`, `access_lists`, `last_revision_id`. Без параметра возвращаются только `id`, `slug`, `title` и `page_type`."
           },
           {
             "in": "query",
@@ -254,7 +274,7 @@
               "type": "boolean"
             },
             "required": false,
-            "description": "Не отправлять уведомление об обновлении страницы подписчикам"
+            "description": "Если `true`, не отправлять подписчикам уведомление об изменении."
           },
           {
             "in": "query",
@@ -266,7 +286,7 @@
               "type": "boolean"
             },
             "required": false,
-            "description": "Если True, то одновременные правки мёрджатся алгоритмом 3-way-merge, иначе - конфликт"
+            "description": "Если `true`, одновременные правки объединяются трёхсторонним слиянием. При `false` несовпадение версий приводит к ошибке конфликта."
           }
         ],
         "responses": {
@@ -285,21 +305,25 @@
           "pages"
         ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PageUpdateSchema"
+                "$ref": "#/components/schemas/PageUpdateRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_page_update_view_update_page_details_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Изменяет страницу: название (`title`), исходный текст (`content` заменяет весь текст страницы), перенаправление (`redirect`), владельца (`owner`), режим доступа (`access_policy`), актуальность (`actuality`). Передавайте только поля, которые меняются. Чтобы не затереть чужие правки, передайте `revision` — версию, на которой основано изменение: при несовпадении вернётся конфликт, а `allow_merge=true` включает трёхстороннее слияние. Чтобы дописать текст без замены, используйте `append_page_content`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__update_page_details"
+        }
       },
       "delete": {
         "operationId": "delete_page",
-        "summary": "Delete Page View",
+        "summary": "Удалить страницу",
         "parameters": [
           {
             "in": "path",
@@ -308,7 +332,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -318,7 +343,8 @@
               "title": "Recursive",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, удалить страницу вместе со всеми подстраницами. Нужны права на удаление всех подстраниц; их число ограничено."
           }
         ],
         "responses": {
@@ -337,13 +363,17 @@
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_page_delete_view_delete_page_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "description": "Удаляет страницу; с `recursive=true` — вместе со всеми подстраницами (нужны права на удаление каждой, число подстраниц ограничено). Ответ содержит `recovery_token`: сохраните его, по нему `recover_page` восстанавливает страницу.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__delete_page"
+        }
       }
     },
     "/v1/pages/move": {
       "post": {
         "operationId": "move_page",
-        "summary": "Move View",
+        "summary": "Перенести страницы",
         "parameters": [
           {
             "in": "query",
@@ -353,7 +383,8 @@
               "title": "Dry Run",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, только проверить возможность переноса, ничего не меняя."
           }
         ],
         "responses": {
@@ -382,13 +413,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_move_view_move_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Переносит страницы на новые адреса вместе с подстраницами. В `operations` — последовательный список переносов: `source` и `target` — slug до и после переноса, `next_to_slug` и `position` (`before`, `after`) задают порядок среди соседних страниц; `copy_inherited_access` копирует унаследованные доступы. `dry_run=true` только проверяет, можно ли выполнить перенос. Операция асинхронная: статус возвращает `get_move_operation_status` по `operation.id` из ответа. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/index"
+        }
       }
     },
     "/v1/pages/{idx}/clone": {
       "post": {
         "operationId": "clone_page",
-        "summary": "Clone Page View",
+        "summary": "Скопировать страницу",
         "parameters": [
           {
             "in": "path",
@@ -397,7 +432,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           }
         ],
         "responses": {
@@ -412,7 +448,7 @@
             }
           }
         },
-        "description": "Клонирование страницы на новое место.\n\nОтложенная операция. Если все проверки пройдены, вернет информацию о том, как проверять статус\n\nКоды ошибок валидации (error_code)\n- `IS_CLOUD_PAGE`: нельзя клонировать облачные страницы\n- `SLUG_OCCUPIED`: после клонирования страница пересекается с уже существующей\n- `SLUG_RESERVED`: нельзя клонировать в зарезервированные страницы\n- `FORBIDDEN`: Нет доступа к исходной странице или к кластеру, в который клонируется страница\n- `QUOTA_EXCEEDED`: Достигнут лимит на создание страниц в текущей организации\n- `CLUSTER_BLOCKED`: Кластер временно заблокирован для переноса.",
+        "description": "Запускает асинхронное копирование страницы на адрес `target` (slug); `title` задаёт новое название, `subscribe_me` — подписку на изменения копии. Ответ содержит `operation.id` и `status_url`; статус возвращает `get_clone_operation_status`. Коды ошибок: `SLUG_OCCUPIED` (адрес занят), `SLUG_RESERVED` (зарезервированный адрес), `FORBIDDEN` (нет доступа к исходной странице или к месту копирования), `QUOTA_EXCEEDED` (лимит страниц организации), `IS_CLOUD_PAGE` (облачные страницы не копируются), `CLUSTER_BLOCKED` (раздел временно заблокирован для переноса).",
         "tags": [
           "pages"
         ],
@@ -427,13 +463,16 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_pages_page_clone_view_clone_page_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__clone_page"
+        }
       }
     },
     "/v1/pages/{idx}/grids": {
       "get": {
         "operationId": "list_page_grids",
-        "summary": "Page Grids View",
+        "summary": "Список динамических таблиц страницы",
         "parameters": [
           {
             "in": "path",
@@ -442,7 +481,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -457,7 +497,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Если указано, отсортировать выдачу по полю в направлении `direction`"
+            "description": "Поле сортировки выдачи; направление задаёт `order_direction`."
           },
           {
             "in": "query",
@@ -477,7 +517,7 @@
               "description": "Если указано поле `order_by`, направление сортировки"
             },
             "required": false,
-            "description": "Если указано поле `order_by`, направление сортировки"
+            "description": "Направление сортировки по `order_by`: `asc` или `desc`."
           },
           {
             "in": "query",
@@ -491,7 +531,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -507,7 +547,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           }
         ],
         "responses": {
@@ -526,13 +567,17 @@
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_grids_view_page_grids_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает динамические таблицы, привязанные к странице: UUID таблицы (`id`, нужен операциям с таблицами), название и время создания. Выдача постраничная: `cursor` и `page_size`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__page_grids"
+        }
       }
     },
     "/v1/pages/{idx}/append-content": {
       "post": {
         "operationId": "append_page_content",
-        "summary": "Append Content View",
+        "summary": "Дописать текст на страницу",
         "parameters": [
           {
             "in": "path",
@@ -541,7 +586,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -557,7 +603,8 @@
               ],
               "title": "Fields"
             },
-            "required": false
+            "required": false,
+            "description": "Дополнительные блоки ответа через запятую: `content`, `attributes`, `breadcrumbs`, `redirect`, `owner`, `access_policy`, `access_lists`, `last_revision_id`. Без параметра возвращаются только `id`, `slug`, `title` и `page_type`."
           },
           {
             "in": "query",
@@ -569,7 +616,7 @@
               "type": "boolean"
             },
             "required": false,
-            "description": "Не отправлять уведомление об обновлении страницы подписчикам"
+            "description": "Если `true`, не отправлять подписчикам уведомление об изменении."
           }
         ],
         "responses": {
@@ -588,23 +635,27 @@
           "pages"
         ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PageAppendContentSchema"
+                "$ref": "#/components/schemas/PageAppendContentRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "x-upstream-operation-id": "wiki_api_v2_public_pages_page_append_content_view_append_content_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Добавляет текст `content` на страницу, не заменяя существующий. Место вставки — ровно одно из полей: `body.location` (`top` — начало, `bottom` — конец страницы), `section` (`id` раздела и `location`: `top` — после заголовка раздела, `bottom` — в конце раздела) или `anchor` (`name` якоря; `fallback=true` — вставить в конец страницы, если якоря нет; `regex=true` — искать якорь регулярным выражением по исходному тексту). `revision` включает проверку версии: при несовпадении вернётся конфликт. Так же на страницу вставляют таблицу (`{% wgrid id=\"<UUID>\" %}`) и прикреплённый файл (`{% file src=\"<download_url>\" name=\"<имя>\" %}`).",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__append_content"
+        }
       }
     },
     "/v1/pages/{idx}/revisions": {
       "get": {
         "operationId": "list_page_revisions",
-        "summary": "Revisions View",
+        "summary": "История версий страницы",
         "parameters": [
           {
             "in": "path",
@@ -613,7 +664,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -624,7 +676,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Получить только ревизии с переданными ID (список значений через запятую)"
+            "description": "Вернуть только версии с этими id, через запятую."
           },
           {
             "in": "query",
@@ -638,7 +690,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -654,7 +706,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           }
         ],
         "responses": {
@@ -673,13 +726,17 @@
           "extra"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_revisions_view_revisions_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает версии страницы; `ids` оставляет только перечисленные версии. Выдача постраничная: `cursor` и `page_size` (до 50). Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/index"
+        }
       }
     },
     "/v1/pages/{idx}/descendants": {
       "get": {
         "operationId": "list_page_descendants_by_id",
-        "summary": "Get Page Descendants",
+        "summary": "Подстраницы по id страницы",
         "parameters": [
           {
             "in": "path",
@@ -688,7 +745,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -698,7 +756,8 @@
               "title": "Include Self",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, включить в ответ и саму страницу."
           },
           {
             "in": "query",
@@ -713,7 +772,8 @@
                 }
               ]
             },
-            "required": false
+            "required": false,
+            "description": "Только актуальные (`actual`) или только устаревшие (`obsolete`) страницы."
           },
           {
             "in": "query",
@@ -727,7 +787,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -743,7 +803,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           },
           {
             "in": "query",
@@ -753,7 +814,8 @@
               "title": "Show All",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, администратор организации или пространства получает все страницы, включая недоступные ему по обычным правам. Для остальных ничего не меняет."
           }
         ],
         "responses": {
@@ -768,18 +830,21 @@
             }
           }
         },
-        "description": "Возвращает потомков страницы по id.",
+        "description": "Возвращает подстраницы всех уровней, доступные текущему пользователю, по числовому id страницы. Выдача постраничная: ответ может содержать меньше `page_size` результатов; следующую страницу запрашивайте с `cursor` из `next_cursor`, пока он не станет null. Администратор организации или пространства получает все подстраницы с `show_all=true`.",
         "tags": [
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_descendants_view_descendants_by_id_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__descendants_by_id"
+        }
       }
     },
     "/v1/pages/descendants": {
       "get": {
         "operationId": "list_page_descendants",
-        "summary": "Get Page Descendants by Slug",
+        "summary": "Подстраницы по адресу страницы",
         "parameters": [
           {
             "in": "query",
@@ -788,7 +853,8 @@
               "title": "Slug",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Адрес страницы относительно корня Вики, например `team/project` (не полный URL). Пустая строка — страницы от корня Вики."
           },
           {
             "in": "query",
@@ -798,7 +864,8 @@
               "title": "Include Self",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, включить в ответ и саму страницу."
           },
           {
             "in": "query",
@@ -813,7 +880,8 @@
                 }
               ]
             },
-            "required": false
+            "required": false,
+            "description": "Только актуальные (`actual`) или только устаревшие (`obsolete`) страницы."
           },
           {
             "in": "query",
@@ -827,7 +895,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -843,7 +911,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           },
           {
             "in": "query",
@@ -853,7 +922,8 @@
               "title": "Show All",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, администратор организации или пространства получает все подстраницы, включая недоступные ему по обычным правам. От корня Вики режим доступен только администратору организации."
           }
         ],
         "responses": {
@@ -868,18 +938,21 @@
             }
           }
         },
-        "description": "Возвращает потомков страницы по slug.",
+        "description": "Возвращает подстраницы всех уровней по адресу (`slug`) страницы; пустой `slug` — страницы от корня Вики. Выдача постраничная: следующую страницу запрашивайте с `cursor` из `next_cursor`, пока он не станет null.",
         "tags": [
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_descendants_view_descendants_by_slug_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__descendants_by_slug"
+        }
       }
     },
     "/v1/pages/{idx}/backlinks": {
       "get": {
         "operationId": "list_page_backlinks",
-        "summary": "Get Page Backlinks",
+        "summary": "Обратные ссылки на страницу",
         "parameters": [
           {
             "in": "path",
@@ -888,7 +961,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -902,7 +976,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -918,7 +992,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           },
           {
             "in": "query",
@@ -928,7 +1003,8 @@
               "title": "For Cluster",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, учитывать ссылки и на подстраницы (смысл выведен из названия параметра)."
           },
           {
             "in": "query",
@@ -938,7 +1014,8 @@
               "title": "Show All",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, администратор получает и страницы, недоступные ему по обычным правам."
           }
         ],
         "responses": {
@@ -957,13 +1034,17 @@
           "extra"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_backlinks_view_backlinks_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает страницы, которые ссылаются на данную. Выдача постраничная: `cursor` и `page_size`. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages/index"
+        }
       }
     },
     "/v1/pages/attachments/download_by_url": {
       "get": {
         "operationId": "download_attachment_by_url",
-        "summary": "Download By Filename Slug Pair View",
+        "summary": "Скачать вложение по ссылке",
         "parameters": [
           {
             "in": "query",
@@ -974,7 +1055,8 @@
               "title": "Url",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Ссылка на вложение вида `slug/.files/имя_файла`, например `team/project/.files/report.pdf`: поле `download_url` из `list_attachments`."
           },
           {
             "in": "query",
@@ -984,26 +1066,38 @@
               "title": "Download",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, отдать файл для скачивания вместо показа в браузере независимо от MIME-типа."
           }
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "Содержимое файла; Content-Type соответствует типу файла.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
           }
         },
-        "description": "Скачать файл по-старинке: по фронтовому url\n\nручка --слишком-- умная - если страница со slug съехала (вместе с файлами)\nпопробуем пройти по редиректам и другим местам\n\ndownload - хедеры обеспечат загрузку файла вместо отображения в браузере вне зависимости от MIME-типа",
+        "description": "Скачивает вложение по ссылке вида `slug/.files/имя_файла`, например `team/project/.files/report.pdf` (поле `download_url` из `list_attachments` или `list_page_resources`). Если страницу перенесли вместе с файлами, новый адрес находится по перенаправлениям. Нужен доступ к чтению страницы. Ответ — содержимое файла.",
         "tags": [
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_attachments_views_download_by_filename_slug_pair_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/attachments/pagesattachments__download_by_filename_slug_pair"
+        }
       }
     },
     "/v1/pages/{idx}/access": {
       "post": {
         "operationId": "create_page_access",
-        "summary": "Create Page Access View",
+        "summary": "Выдать доступ к странице",
         "parameters": [
           {
             "in": "path",
@@ -1012,7 +1106,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           }
         ],
         "responses": {
@@ -1027,7 +1122,7 @@
             }
           }
         },
-        "description": "Добавить доступ пользователю/группе к странице.",
+        "description": "Выдаёт пользователю (`user`) или группе (`group`, только одно из полей) персональный доступ к странице с ролью `role`: `reader` (чтение), `editor` (редактирование), `extra_editor` (расширенное редактирование), `author` (полный доступ). `inheritance`: `inherited` — доступ наследуют подстраницы, `not_inherited` — нет. Набор ролей зависит от режима доступа организации: в старом режиме есть только `editor` и `author`, а `author` назначается только пользователю.",
         "tags": [
           "access"
         ],
@@ -1042,11 +1137,14 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_pages_page_access_views_create_page_access_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages_access/pagesaccess__create_page_access"
+        }
       },
       "delete": {
-        "operationId": "delete_page_accesses",
-        "summary": "Delete Page Accesses View",
+        "operationId": "delete_all_page_accesses",
+        "summary": "Удалить все персональные доступы",
         "parameters": [
           {
             "in": "path",
@@ -1055,7 +1153,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -1067,7 +1166,7 @@
               "type": "boolean"
             },
             "required": false,
-            "description": "Если True - вызывается ошибка, в случае если при удалении доступа соавтор теряет доступ на чтение или на изменение доступов"
+            "description": "Если `true`, вернуть ошибку, когда после изменения соавтор потеряет право читать страницу или менять доступы к ней. Рекомендуется `true`."
           }
         ],
         "responses": {
@@ -1082,18 +1181,21 @@
             }
           }
         },
-        "description": "Удаляет все персональные доступы страницы.",
+        "description": "Удаляет все персональные доступы страницы, кроме доступа владельца. Вернуть их можно только повторной выдачей. Передавайте `prevent_selflock=true`, чтобы случайно не лишить доступа текущего пользователя.",
         "tags": [
           "access"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_page_access_views_delete_page_accesses_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages_access/pagesaccess__delete_page_accesses"
+        }
       }
     },
     "/v1/pages/{idx}/access/{access_id}": {
       "post": {
         "operationId": "update_page_access",
-        "summary": "Update Page Access View",
+        "summary": "Изменить доступ к странице",
         "parameters": [
           {
             "in": "path",
@@ -1102,7 +1204,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "path",
@@ -1111,7 +1214,8 @@
               "title": "Access Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор персонального доступа: поле `id` из ответа `create_page_access` или `access_lists.direct[].id` из ответа `get_page_by_id` с `fields=access_lists`."
           },
           {
             "in": "query",
@@ -1123,7 +1227,7 @@
               "type": "boolean"
             },
             "required": false,
-            "description": "Если True - вызывается ошибка, в случае если при обновлении доступа соавтор теряет доступ на чтение или на изменение доступов"
+            "description": "Если `true`, вернуть ошибку, когда после изменения соавтор потеряет право читать страницу или менять доступы к ней. Рекомендуется `true`."
           }
         ],
         "responses": {
@@ -1138,7 +1242,7 @@
             }
           }
         },
-        "description": "Обновить доступ пользователя/группы к странице.",
+        "description": "Меняет роль (`role`: `reader`, `editor`, `extra_editor`, `author`) и наследование подстраницами (`inheritance`: `inherited`, `not_inherited`) существующего персонального доступа `access_id`.",
         "tags": [
           "access"
         ],
@@ -1153,11 +1257,14 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_pages_page_access_views_update_page_access_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages_access/pagesaccess__update_page_access"
+        }
       },
       "delete": {
         "operationId": "delete_page_access",
-        "summary": "Delete Page Access View",
+        "summary": "Удалить доступ к странице",
         "parameters": [
           {
             "in": "path",
@@ -1166,7 +1273,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "path",
@@ -1175,7 +1283,8 @@
               "title": "Access Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор персонального доступа: поле `id` из ответа `create_page_access` или `access_lists.direct[].id` из ответа `get_page_by_id` с `fields=access_lists`."
           },
           {
             "in": "query",
@@ -1187,7 +1296,7 @@
               "type": "boolean"
             },
             "required": false,
-            "description": "Если True - вызывается ошибка, в случае если при удалении доступов соавтор теряет доступ на чтение или на изменение доступов"
+            "description": "Если `true`, вернуть ошибку, когда после изменения соавтор потеряет право читать страницу или менять доступы к ней. Рекомендуется `true`."
           }
         ],
         "responses": {
@@ -1202,18 +1311,21 @@
             }
           }
         },
-        "description": "Удалить доступ пользователя/группы к странице.",
+        "description": "Удаляет один персональный доступ `access_id` пользователя или группы. Передавайте `prevent_selflock=true`, чтобы случайно не лишить доступа текущего пользователя.",
         "tags": [
           "access"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_page_access_views_delete_page_access_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pages_access/pagesaccess__delete_page_access"
+        }
       }
     },
     "/v1/pages/{idx}/resources": {
       "get": {
         "operationId": "list_page_resources",
-        "summary": "Resources View",
+        "summary": "Ресурсы страницы",
         "parameters": [
           {
             "in": "path",
@@ -1222,7 +1334,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -1244,7 +1357,7 @@
               "title": "Order By"
             },
             "required": false,
-            "description": "Если указано, отсортировать выдачу по полю в направлении `direction`"
+            "description": "Поле сортировки выдачи; направление задаёт `order_direction`."
           },
           {
             "in": "query",
@@ -1264,7 +1377,7 @@
               "description": "Если указано поле `order_by`, направление сортировки"
             },
             "required": false,
-            "description": "Если указано поле `order_by`, направление сортировки"
+            "description": "Направление сортировки по `order_by`: `asc` или `desc`."
           },
           {
             "in": "query",
@@ -1278,7 +1391,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -1294,7 +1407,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           },
           {
             "in": "query",
@@ -1305,7 +1419,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Необходимые типы ресурсов, через запятую. Возможные значения: attachment, grid"
+            "description": "Нужные типы ресурсов через запятую: `attachment`, `grid`."
           },
           {
             "in": "query",
@@ -1324,7 +1438,7 @@
               "title": "Q"
             },
             "required": false,
-            "description": "Поиск по заголовку"
+            "description": "Поиск по названию ресурса."
           }
         ],
         "responses": {
@@ -1343,13 +1457,17 @@
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_resources_views_resources_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает вложения и динамические таблицы страницы одним списком: у каждого элемента `results` есть тип `type` (`attachment` или `grid`) и данные `item`. `types` оставляет нужные типы, `q` ищет по названию. Выдача постраничная: `cursor` и `page_size`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/pagesresources/pagesresources__resources"
+        }
       }
     },
     "/v1/pages/{idx}/attachments": {
       "get": {
         "operationId": "list_attachments",
-        "summary": "Attachments View",
+        "summary": "Список вложений страницы",
         "parameters": [
           {
             "in": "path",
@@ -1358,7 +1476,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -1374,7 +1493,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Если указано, отсортировать выдачу по полю в направлении `direction`"
+            "description": "Поле сортировки выдачи; направление задаёт `order_direction`."
           },
           {
             "in": "query",
@@ -1394,7 +1513,7 @@
               "description": "Если указано поле `order_by`, направление сортировки"
             },
             "required": false,
-            "description": "Если указано поле `order_by`, направление сортировки"
+            "description": "Направление сортировки по `order_by`: `asc` или `desc`."
           },
           {
             "in": "query",
@@ -1408,7 +1527,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -1424,7 +1543,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           }
         ],
         "responses": {
@@ -1443,11 +1563,15 @@
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_attachments_views_attachments_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает вложения страницы: `id` (нужен для скачивания и удаления), имя, `download_url`, размер в МиБ, MIME-тип, наличие превью и статус проверки антивирусом. Выдача постраничная: `cursor` и `page_size`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/attachments/pagesattachments__attachments"
+        }
       },
       "post": {
         "operationId": "attach_uploaded_files",
-        "summary": "Attach File View",
+        "summary": "Прикрепить загруженные файлы",
         "parameters": [
           {
             "in": "path",
@@ -1456,7 +1580,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           }
         ],
         "responses": {
@@ -1471,7 +1596,7 @@
             }
           }
         },
-        "description": "Добавление файла из upload_session на страницу",
+        "description": "Прикрепляет к странице файлы из завершённых сессий загрузки: `upload_sessions` — список `session_id`. Порядок: `create_upload_session` → `upload_file_part` → `finish_upload_session` → `attach_uploaded_files`. Сессии должны принадлежать текущему пользователю и организации; нужно право редактирования страницы. В тексте страницы файл сам не появляется: добавьте разметку `{% file src=\"<download_url>\" name=\"<имя>\" %}` через `append_page_content`.",
         "tags": [
           "attachments"
         ],
@@ -1486,13 +1611,16 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_pages_attachments_views_attach_file_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/attachments/pagesattachments__attach_file"
+        }
       }
     },
     "/v1/pages/{idx}/attachments/{file_id}": {
       "get": {
         "operationId": "get_attachment",
-        "summary": "Attachment View",
+        "summary": "Вложение страницы",
         "parameters": [
           {
             "in": "path",
@@ -1501,7 +1629,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "path",
@@ -1510,7 +1639,8 @@
               "title": "File Id",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id вложения на этой странице: поле `id` элемента `results` из ответа `list_attachments`."
           }
         ],
         "responses": {
@@ -1525,16 +1655,19 @@
             }
           }
         },
-        "description": "Метаданные одного вложения страницы по его числовому id.",
+        "description": "Возвращает метаданные одного вложения по `file_id`: имя, `download_url`, размер в МиБ, MIME-тип, наличие превью и статус проверки антивирусом. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
         "tags": [
           "extra"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_attachments_views_attachment_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/attachments/index"
+        }
       },
       "delete": {
         "operationId": "delete_attachment",
-        "summary": "Delete Attach View",
+        "summary": "Удалить вложение",
         "parameters": [
           {
             "in": "path",
@@ -1543,7 +1676,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "path",
@@ -1552,7 +1686,8 @@
               "title": "File Id",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id вложения на этой странице: поле `id` элемента `results` из ответа `list_attachments`."
           }
         ],
         "responses": {
@@ -1571,13 +1706,17 @@
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_attachments_views_delete_attach_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "description": "Удаляет вложение страницы. Доступно загрузившему файл или пользователю с правом управления доступами страницы; также нужен доступ к чтению страницы. Ссылки на файл в тексте страницы не удаляются.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/attachments/pagesattachments__delete_attach"
+        }
       }
     },
     "/v1/pages/{idx}/attachments/{file_id}/download": {
       "get": {
         "operationId": "download_attachment",
-        "summary": "Download By File Id View",
+        "summary": "Скачать вложение по id",
         "parameters": [
           {
             "in": "path",
@@ -1586,7 +1725,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "path",
@@ -1595,26 +1735,38 @@
               "title": "File Id",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id вложения на этой странице: поле `id` элемента `results` из ответа `list_attachments`."
           }
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "Содержимое файла; Content-Type соответствует типу файла.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
           }
         },
-        "description": "Скачать файл по перманентному ID",
+        "description": "Скачивает вложение по числовому id страницы и `file_id` из `list_attachments`. Ответ — содержимое файла.",
         "tags": [
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_attachments_views_download_by_file_id_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/attachments/pagesattachments__download_by_file_id"
+        }
       }
     },
     "/v1/pages/{idx}/attachments/{file_id}/preview": {
       "get": {
         "operationId": "download_attachment_preview",
-        "summary": "Preview By File Id View",
+        "summary": "Скачать превью вложения",
         "parameters": [
           {
             "in": "path",
@@ -1623,7 +1775,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "path",
@@ -1632,26 +1785,38 @@
               "title": "File Id",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id вложения на этой странице: поле `id` элемента `results` из ответа `list_attachments`."
           }
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "Содержимое файла; Content-Type соответствует типу файла.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
           }
         },
-        "description": "Получение превью для файлов изображений. В случае, если\nпревью недоступно, например, файл не является изображением, будет\nвозращен png файл размером 1 пиксель.",
+        "description": "Возвращает превью вложения-изображения. Если превью нет (например, файл не изображение), приходит PNG размером 1 пиксель. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
         "tags": [
           "extra"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_attachments_views_preview_by_file_id_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/attachments/index"
+        }
       }
     },
     "/v1/pages/{idx}/comments": {
       "get": {
         "operationId": "list_comments",
-        "summary": "Comments View",
+        "summary": "Комментарии страницы",
         "parameters": [
           {
             "in": "path",
@@ -1660,7 +1825,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "query",
@@ -1674,7 +1840,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -1690,7 +1856,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           },
           {
             "in": "query",
@@ -1702,7 +1869,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Если указано, отсортировать выдачу по полю в направлении `direction`"
+            "description": "Поле сортировки выдачи; направление задаёт `order_direction`."
           },
           {
             "in": "query",
@@ -1722,7 +1889,7 @@
               "description": "Если указано поле `order_by`, направление сортировки"
             },
             "required": false,
-            "description": "Если указано поле `order_by`, направление сортировки"
+            "description": "Направление сортировки по `order_by`: `asc` или `desc`."
           },
           {
             "in": "query",
@@ -1741,7 +1908,7 @@
               "description": "Фильтрация по статусу комментария, принимает CommentResolveStatus (resolved, unresolved)"
             },
             "required": false,
-            "description": "Фильтрация по статусу комментария, принимает CommentResolveStatus (resolved, unresolved)"
+            "description": "Статус обсуждения: `resolved` (решённые) или `unresolved` (нерешённые)."
           }
         ],
         "responses": {
@@ -1760,11 +1927,15 @@
           "comments"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_comments_views_comments_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает начальные комментарии обсуждений на странице; ответы в ветках не входят, их возвращает `get_comment_thread`. По умолчанию — по дате создания от новых к старым. `status_filter` оставляет решённые (`resolved`) или нерешённые (`unresolved`) обсуждения. Выдача постраничная: `cursor` и `page_size`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/comments/pagescomments__comments"
+        }
       },
       "post": {
         "operationId": "create_comment",
-        "summary": "Create Comment View",
+        "summary": "Добавить комментарий",
         "parameters": [
           {
             "in": "path",
@@ -1773,7 +1944,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           }
         ],
         "responses": {
@@ -1802,13 +1974,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_pages_comments_views_create_comment_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Добавляет комментарий с текстом `body`. Для нового обсуждения не передавайте `thread_id`; для ответа в ветке передайте в `thread_id` id её начального комментария, а в `parent_id` — комментарий, на который отвечаете (сам `parent_id` к ветке не привязывает). `inline_text` — фрагмент текста страницы, к которому относится комментарий. Нужен доступ к чтению страницы; комментарии должны быть включены в организации и на странице.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/comments/pagescomments__create_comment"
+        }
       }
     },
     "/v1/pages/{idx}/comments/{comment_id}/thread": {
       "get": {
         "operationId": "get_comment_thread",
-        "summary": "Comments Thread View",
+        "summary": "Ветка комментариев",
         "parameters": [
           {
             "in": "path",
@@ -1817,7 +1993,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "path",
@@ -1826,7 +2003,8 @@
               "title": "Comment Id",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Id начального комментария ветки: поле `id` элемента `results` из ответа `list_comments`."
           },
           {
             "in": "query",
@@ -1840,7 +2018,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -1856,7 +2034,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           }
         ],
         "responses": {
@@ -1875,13 +2054,17 @@
           "comments"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_pages_comments_views_comments_thread_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает ответы в ветке комментария `comment_id` от старых к новым; сам начальный комментарий в ответ не входит. Выдача постраничная: `cursor` и `page_size`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/comments/pagescomments__thread_comments"
+        }
       }
     },
     "/v1/pages/{idx}/comments/{comment_id}": {
       "delete": {
         "operationId": "delete_comment",
-        "summary": "Delete Comment View",
+        "summary": "Удалить комментарий",
         "parameters": [
           {
             "in": "path",
@@ -1890,7 +2073,8 @@
               "title": "Idx",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Числовой id страницы: поле `id` из ответа `get_page`, `get_page_by_id` или `create_page`. Не slug и не URL."
           },
           {
             "in": "path",
@@ -1899,7 +2083,8 @@
               "title": "Comment Id",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Id комментария на этой странице: поле `id` из ответа `list_comments`, `get_comment_thread` или `create_comment`."
           }
         ],
         "responses": {
@@ -1918,13 +2103,17 @@
           "comments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_pages_comments_views_delete_comment_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "description": "Удаляет комментарий; доступно автору или пользователю с правом управления доступами страницы. Удаление начального комментария удаляет и все ответы в его ветке. В ответе — число оставшихся активных комментариев страницы.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/comments/pagescomments__delete_comment"
+        }
       }
     },
     "/v1/grids": {
       "post": {
         "operationId": "create_grid",
-        "summary": "Create Grid View",
+        "summary": "Создать динамическую таблицу",
         "parameters": [],
         "responses": {
           "200": {
@@ -1938,7 +2127,7 @@
             }
           }
         },
-        "description": "Создать новый грид как ресурс страницы",
+        "description": "Создаёт динамическую таблицу с названием `title` как ресурс существующей страницы `page` (`id` или `slug`; если переданы оба, используется `id`). Ответ содержит UUID таблицы (`id`) и `revision`. На странице таблица сама не появляется: вставьте разметку `{% wgrid id=\"<UUID>\" %}` через `append_page_content`. Затем добавьте столбцы (`add_grid_columns`) и строки (`add_grid_rows`).",
         "tags": [
           "grids"
         ],
@@ -1953,13 +2142,16 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_create_grid_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__create_grid"
+        }
       }
     },
     "/v1/grids/{idx}": {
       "get": {
         "operationId": "get_grid",
-        "summary": "Get Grid View",
+        "summary": "Получить динамическую таблицу",
         "parameters": [
           {
             "in": "path",
@@ -1969,7 +2161,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           },
           {
             "in": "query",
@@ -1980,7 +2173,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Вернуть только определенные колонки. Слаг через запятую"
+            "description": "Вернуть только эти столбцы: slug через запятую."
           },
           {
             "in": "query",
@@ -1991,7 +2184,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Вернуть только определенные ряды. ID через запятую"
+            "description": "Вернуть только эти строки: id через запятую."
           },
           {
             "in": "query",
@@ -2002,7 +2195,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Отфильтровать строки; Например `[slug] ~ wiki AND [slug2]<32`"
+            "description": "Условие отбора строк, например `[slug] ~ wiki AND [slug2] < 32`."
           },
           {
             "in": "query",
@@ -2013,7 +2206,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Отсортировать строки по колонкам; Например `slug, -slug2, slug3`"
+            "description": "Сортировка строк по столбцам, например `slug, -slug2` (минус — по убыванию)."
           },
           {
             "in": "query",
@@ -2024,7 +2217,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Загрузить старую версию грида"
+            "description": "Вернуть старую версию таблицы с этим номером."
           },
           {
             "in": "query",
@@ -2035,7 +2228,7 @@
               "type": "string"
             },
             "required": false,
-            "description": "Дополнительные поля, через запятую; см. описание формата ответа за деталями"
+            "description": "Дополнительные блоки ответа через запятую: `attributes`, `user_permissions`."
           }
         ],
         "responses": {
@@ -2054,11 +2247,15 @@
           "grids"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_get_grid_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает таблицу: структуру (столбцы), строки и текущую `revision`, которую передают в изменяющие операции. `only_cols` и `only_rows` ограничивают столбцы и строки, `filter` отбирает строки, `sort` сортирует, `revision` возвращает старую версию таблицы.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__get_grid"
+        }
       },
       "post": {
         "operationId": "update_grid",
-        "summary": "Update Grid View",
+        "summary": "Изменить динамическую таблицу",
         "parameters": [
           {
             "in": "path",
@@ -2068,7 +2265,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2097,11 +2295,15 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_update_grid_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Меняет настройки таблицы: название (`title`) и сортировку по умолчанию (`default_sort` — список объектов вида `{\"<slug столбца>\": \"asc\"}`). `revision` — версия таблицы, на которой основано изменение. В ответе — новая `revision`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__update_grid"
+        }
       },
       "delete": {
         "operationId": "delete_grid",
-        "summary": "Delete Grid View",
+        "summary": "Удалить динамическую таблицу",
         "parameters": [
           {
             "in": "path",
@@ -2111,7 +2313,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2130,13 +2333,17 @@
           "grids"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_delete_grid_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "description": "Удаляет динамическую таблицу со всеми данными. Доступно создателю таблицы или пользователю с правом управления доступами страницы.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__delete_grid"
+        }
       }
     },
     "/v1/grids/{idx}/rows": {
       "post": {
         "operationId": "add_grid_rows",
-        "summary": "Add Rows View",
+        "summary": "Добавить строки таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2146,7 +2353,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2175,11 +2383,15 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_add_rows_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Добавляет строки. Столбцы должны уже существовать (`add_grid_columns`). `rows` — массив объектов: ключ — slug столбца, значение — содержимое ячейки типа столбца, например `{\"rows\": [{\"id\": 1, \"name\": \"One\"}]}`. Место вставки — `after_row_id` или `position` (с нуля), по умолчанию в конец. В ответе — id новых строк и новая `revision`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__add_rows"
+        }
       },
       "delete": {
         "operationId": "remove_grid_rows",
-        "summary": "Remove Rows View",
+        "summary": "Удалить строки таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2189,7 +2401,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2218,13 +2431,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_remove_rows_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "description": "Удаляет строки с id из `row_ids` вместе с данными. `revision` — версия таблицы, на которой основано изменение.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__remove_rows"
+        }
       }
     },
     "/v1/grids/{idx}/columns": {
       "post": {
         "operationId": "add_grid_columns",
-        "summary": "Add Columns View",
+        "summary": "Добавить столбцы таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2234,7 +2451,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2263,11 +2481,15 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_add_columns_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Добавляет столбцы: в `columns` у каждого обязательны уникальный `slug`, `title`, `type` (`string`, `number`, `date`, `select`, `staff`, `checkbox`, `ticket`, `ticket_field`) и `required`. `position` — позиция вставки с нуля, по умолчанию в конец таблицы. В ответе — новая `revision`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__add_columns"
+        }
       },
       "delete": {
         "operationId": "remove_grid_columns",
-        "summary": "Remove Columns View",
+        "summary": "Удалить столбцы таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2277,7 +2499,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2306,13 +2529,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_remove_columns_view",
-        "x-access-level": "destructive"
+        "x-access-level": "destructive",
+        "description": "Удаляет столбцы со slug из `column_slugs` вместе с данными. `revision` — версия таблицы, на которой основано изменение.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__remove_columns"
+        }
       }
     },
     "/v1/grids/{idx}/columns/suggest": {
       "post": {
         "operationId": "suggest_grid_column",
-        "summary": "Suggest Column View",
+        "summary": "Проверить slug столбца",
         "parameters": [
           {
             "in": "path",
@@ -2322,7 +2549,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2337,7 +2565,7 @@
             }
           }
         },
-        "description": "Проверяет, существует ли столбец с переданным слагом, если слаг уже занят, предложит замену.\nЕсли передан title, тогда он будет нормализован в слаг и проверка будет сделана по полученному слагу.",
+        "description": "Проверяет, свободен ли slug столбца, и предлагает замену, если он занят; если передан `title`, slug строится из него. Таблицу не меняет. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
         "tags": [
           "extra"
         ],
@@ -2352,13 +2580,16 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_suggest_view_suggest_column_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/index"
+        }
       }
     },
     "/v1/grids/{idx}/cells": {
       "post": {
         "operationId": "update_grid_cells",
-        "summary": "Update Cells View",
+        "summary": "Изменить ячейки таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2368,7 +2599,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2397,13 +2629,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_update_cells_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Меняет значения ячеек: `cells` — непустой список объектов `{row_id, column_slug, value}`. `revision` — версия таблицы, на которой основано изменение: при параллельной правке той же ячейки возможен конфликт, правки других ячеек объединяются.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__update_cells"
+        }
       }
     },
     "/v1/grids/{idx}/column/{column_slug}": {
       "post": {
         "operationId": "update_grid_column",
-        "summary": "Update Column View",
+        "summary": "Изменить столбец таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2413,7 +2649,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           },
           {
             "in": "path",
@@ -2422,7 +2659,8 @@
               "title": "Column Slug",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Slug столбца из структуры таблицы (`get_grid`)."
           }
         ],
         "responses": {
@@ -2451,13 +2689,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_update_column_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Меняет свойства столбца `column_slug`: название, описание, обязательность, ширину, формат текста, закрепление, цвет, множественный выбор и варианты выбора. Передавайте только изменяемые поля. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/index"
+        }
       }
     },
     "/v1/grids/{idx}/rows/move": {
       "post": {
         "operationId": "move_grid_rows",
-        "summary": "Move Rows View",
+        "summary": "Переместить строки таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2467,7 +2709,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2496,13 +2739,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_move_rows_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Перемещает строку `row_id` и `rows_count` следующих за ней строк: после строки `after_row_id` (приоритетнее) или на позицию `position` с нуля; без обоих полей — в конец таблицы.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__move_rows"
+        }
       }
     },
     "/v1/grids/{idx}/rows/{row_id}": {
       "post": {
         "operationId": "update_grid_row",
-        "summary": "Update Row View",
+        "summary": "Изменить оформление строки таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2512,7 +2759,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           },
           {
             "in": "path",
@@ -2521,7 +2769,8 @@
               "title": "Row Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Id строки из ответа `get_grid` или `add_grid_rows`."
           }
         ],
         "responses": {
@@ -2550,13 +2799,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_update_row_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Меняет оформление строки `row_id`: закрепление (`pinned`) и цвет фона (`color`). Значения ячеек меняет `update_grid_cells`. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/index"
+        }
       }
     },
     "/v1/grids/{idx}/columns/move": {
       "post": {
         "operationId": "move_grid_columns",
-        "summary": "Move Columns View",
+        "summary": "Переместить столбцы таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2566,7 +2819,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2595,13 +2849,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_move_columns_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Перемещает столбец `column_slug` и `columns_count` следующих за ним столбцов на позицию `position` (с нуля).",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__move_columns"
+        }
       }
     },
     "/v1/grids/{idx}/clone": {
       "post": {
         "operationId": "clone_grid",
-        "summary": "Clone Grid View",
+        "summary": "Скопировать динамическую таблицу",
         "parameters": [
           {
             "in": "path",
@@ -2611,7 +2869,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "UUID динамической таблицы: поле `id` из ответа `create_grid` или `results[].id` из ответа `list_page_grids`. Это не числовой id страницы."
           }
         ],
         "responses": {
@@ -2640,13 +2899,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_v2_public_grids_views_clone_grid_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Запускает асинхронное копирование таблицы на страницу `target` (slug; если страницы нет, она будет создана). `title` задаёт новое название, `with_data=true` копирует и строки. Статус возвращает `get_clone_inline_grid_operation_status` по `operation.id` из ответа.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/grids/grids__clone_grid"
+        }
       }
     },
     "/v1/users/me": {
       "get": {
         "operationId": "get_current_user",
-        "summary": "Me View",
+        "summary": "Текущий пользователь",
         "parameters": [],
         "responses": {
           "200": {
@@ -2660,18 +2923,21 @@
             }
           }
         },
-        "description": "Возвращает информацию о пользователе.",
+        "description": "Возвращает пользователя, от имени которого выполняются запросы: логин, личный раздел (`home_cluster`), идентификатор и организацию. Подходит для проверки токена и организации.",
         "tags": [
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_me_views_me_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/users/users__me"
+        }
       }
     },
     "/v1/upload_sessions": {
       "post": {
         "operationId": "create_upload_session",
-        "summary": "Create Upload Session View",
+        "summary": "Создать сессию загрузки файла",
         "parameters": [],
         "responses": {
           "200": {
@@ -2699,13 +2965,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_b2b_v1_upload_sessions_views_create_upload_session_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Создаёт сессию загрузки файла: `file_name` и точный размер `file_size` в байтах. Ответ содержит `session_id` и `storage_type`. Дальше: `upload_file_part` → `finish_upload_session` → `attach_uploaded_files`. Незавершённые сессии занимают квоту: ненужные отменяйте через `abort_upload_session` или `abort_all_upload_sessions`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/upload_sessions/upload_sessions__create_upload_session"
+        }
       }
     },
     "/v1/upload_sessions/abort_active_uploads": {
       "post": {
         "operationId": "abort_all_upload_sessions",
-        "summary": "Abort All View",
+        "summary": "Прервать все сессии загрузки",
         "parameters": [],
         "responses": {
           "200": {
@@ -2719,18 +2989,21 @@
             }
           }
         },
-        "description": "Отменить все активные закачки пользователя чтобы освободить квоту",
+        "description": "Отменяет все активные сессии загрузки файлов текущего пользователя, чтобы освободить квоту. Незавершённые загрузки придётся начинать заново.",
         "tags": [
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_upload_sessions_views_abort_all_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/upload_sessions/upload_sessions__abort_all"
+        }
       }
     },
     "/v1/upload_sessions/{session_id}": {
       "get": {
         "operationId": "get_upload_session",
-        "summary": "Get Upload Session View",
+        "summary": "Получить сессию загрузки",
         "parameters": [
           {
             "in": "path",
@@ -2740,7 +3013,8 @@
               "title": "Session Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор сессии загрузки (UUID): поле `session_id` из ответа `create_upload_session`."
           }
         ],
         "responses": {
@@ -2759,13 +3033,17 @@
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_upload_sessions_views_get_upload_session_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает сессию загрузки: статус (`not_started`, `in_progress`, `finished`, `aborted`, `used`, `cleanup`), имя и размер файла, `storage_type`. Сессия должна принадлежать текущему пользователю и организации.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/upload_sessions/upload_sessions__get_upload_session"
+        }
       }
     },
     "/v1/upload_sessions/{session_id}/upload_part": {
       "put": {
         "operationId": "upload_file_part",
-        "summary": "Upload Part View",
+        "summary": "Загрузить часть файла",
         "parameters": [
           {
             "in": "path",
@@ -2775,7 +3053,8 @@
               "title": "Session Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор сессии загрузки (UUID): поле `session_id` из ответа `create_upload_session`."
           },
           {
             "in": "query",
@@ -2786,7 +3065,8 @@
               "title": "Part Number",
               "type": "integer"
             },
-            "required": true
+            "required": true,
+            "description": "Номер части от 1 до 10000. Для файла целиком — 1; части нумеруйте подряд с 1."
           }
         ],
         "responses": {
@@ -2801,18 +3081,33 @@
             }
           }
         },
-        "description": "Все куски кроме последнего должны быть >=5mb",
+        "description": "Загружает часть файла в сессию: тело — байты части (`application/octet-stream`), `part_number` — номер части от 1 до 10000. Файл до 16 МиБ передавайте одной частью с `part_number=1`. Больший файл режьте на части по 5–16 МиБ и нумеруйте подряд с 1; меньше 5 МиБ может быть только последняя часть. Части можно загружать параллельно и повторять при ошибке. Если `storage_type` сессии не `s3` и не `custom_s3` (загрузка через сервис загрузки файлов), передайте файл целиком одним запросом: размер должен совпасть с `file_size`. После всех частей вызовите `finish_upload_session`.",
         "tags": [
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_upload_sessions_views_upload_part_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/upload_sessions/upload_sessions__upload_part"
+        },
+        "requestBody": {
+          "required": true,
+          "description": "Байты части файла.",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        }
       }
     },
     "/v1/upload_sessions/{session_id}/finish": {
       "post": {
         "operationId": "finish_upload_session",
-        "summary": "Complete Multipart Upload View",
+        "summary": "Завершить сессию загрузки",
         "parameters": [
           {
             "in": "path",
@@ -2822,7 +3117,8 @@
               "title": "Session Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор сессии загрузки (UUID): поле `session_id` из ответа `create_upload_session`."
           }
         ],
         "responses": {
@@ -2837,18 +3133,21 @@
             }
           }
         },
-        "description": "Все куски кроме последнего должны быть >=5mb",
+        "description": "Завершает сессию после загрузки всех частей. После этого файл прикрепляют к странице через `attach_uploaded_files`.",
         "tags": [
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_upload_sessions_views_complete_multipart_upload_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/upload_sessions/upload_sessions__complete_multipart_upload"
+        }
       }
     },
     "/v1/upload_sessions/{session_id}/abort": {
       "post": {
         "operationId": "abort_upload_session",
-        "summary": "Abort Multipart Upload View",
+        "summary": "Прервать сессию загрузки",
         "parameters": [
           {
             "in": "path",
@@ -2858,7 +3157,8 @@
               "title": "Session Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор сессии загрузки (UUID): поле `session_id` из ответа `create_upload_session`."
           }
         ],
         "responses": {
@@ -2877,13 +3177,17 @@
           "attachments"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_upload_sessions_views_abort_multipart_upload_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Отменяет загрузку файла в сессии; продолжить её после этого нельзя.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/upload_sessions/upload_sessions__abort_multipart_upload"
+        }
       }
     },
     "/v1/operations/move/{task_id}": {
       "get": {
         "operationId": "get_move_operation_status",
-        "summary": "Get Move Operation Status View",
+        "summary": "Статус переноса страниц",
         "parameters": [
           {
             "in": "path",
@@ -2892,7 +3196,8 @@
               "title": "Task Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор асинхронной операции: поле `operation.id` из ответа операции, которая её запустила."
           }
         ],
         "responses": {
@@ -2911,13 +3216,17 @@
           "extra"
         ],
         "x-upstream-operation-id": "wiki_async_operations_views_get_move_operation_status_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает статус асинхронного переноса страниц (`move_page`): `status` (`scheduled`, `in_progress`, `success`, `failed`), `progress` и `result`. Опрашивайте, пока операция не завершится. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/operations/index"
+        }
       }
     },
     "/v1/operations/clone/{task_id}": {
       "get": {
         "operationId": "get_clone_operation_status",
-        "summary": "Get Clone Operation Status View",
+        "summary": "Статус копирования страницы",
         "parameters": [
           {
             "in": "path",
@@ -2926,7 +3235,8 @@
               "title": "Task Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор асинхронной операции: поле `operation.id` из ответа операции, которая её запустила."
           }
         ],
         "responses": {
@@ -2945,13 +3255,17 @@
           "pages"
         ],
         "x-upstream-operation-id": "wiki_async_operations_views_get_clone_operation_status_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает статус асинхронного копирования страницы (`clone_page`): `status` (`scheduled`, `in_progress`, `success`, `failed`), `progress` и `result`. Опрашивайте, пока операция не завершится.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/operations/operations__get_clone_operation_status"
+        }
       }
     },
     "/v1/operations/clone_inline_grid/{task_id}": {
       "get": {
         "operationId": "get_clone_inline_grid_operation_status",
-        "summary": "Get Clone Inline Grid Operation Status View",
+        "summary": "Статус копирования таблицы",
         "parameters": [
           {
             "in": "path",
@@ -2960,7 +3274,8 @@
               "title": "Task Id",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Идентификатор асинхронной операции: поле `operation.id` из ответа операции, которая её запустила."
           }
         ],
         "responses": {
@@ -2979,13 +3294,17 @@
           "grids"
         ],
         "x-upstream-operation-id": "wiki_async_operations_views_get_clone_inline_grid_operation_status_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Возвращает статус асинхронного копирования динамической таблицы (`clone_grid`): `status` (`scheduled`, `in_progress`, `success`, `failed`), `progress` и `result`. Опрашивайте, пока операция не завершится.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/operations/operations__get_clone_inline_grid_operation_status"
+        }
       }
     },
     "/v1/recovery_tokens/{idx}/recover": {
       "post": {
         "operationId": "recover_page",
-        "summary": "Recover Page By Token View",
+        "summary": "Восстановить удалённую страницу",
         "parameters": [
           {
             "in": "path",
@@ -2995,7 +3314,8 @@
               "title": "Idx",
               "type": "string"
             },
-            "required": true
+            "required": true,
+            "description": "Токен восстановления (UUID): поле `recovery_token` из ответа `delete_page`."
           }
         ],
         "responses": {
@@ -3014,13 +3334,17 @@
           "pages"
         ],
         "x-upstream-operation-id": "wiki_api_v2_public_recovery_tokens_views_recover_page_by_token_view",
-        "x-access-level": "write"
+        "x-access-level": "write",
+        "description": "Восстанавливает удалённую страницу по токену из ответа `delete_page`. Одного токена недостаточно: права пользователя проверяются заново. Если в организации ограничено создание страниц без родительской, нужна существующая родительская страница и право создавать в ней подстраницы.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/recovery_tokens/recovery_tokens__recover_page_by_token"
+        }
       }
     },
     "/v1/search": {
       "post": {
         "operationId": "search",
-        "summary": "Search View",
+        "summary": "Поиск по Вики",
         "parameters": [],
         "responses": {
           "200": {
@@ -3048,13 +3372,17 @@
           "required": true
         },
         "x-upstream-operation-id": "wiki_api_b2b_v1_search_views_search_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "description": "Ищет по тексту страниц и файлов Вики: `query` — текст запроса. `filters`: `type` (`page` или `file`), `authors`, `cluster` (slug раздела), `created_at` и `modified_at` (интервалы `from`/`to`), `show_obsolete`. `order_by`: `relevancy`, `creation_date`, `modified_date`. Разбивка на страницы здесь своя: `cursor` — номер страницы выдачи с 1 (до 500), `limit` — до 50 результатов. `highlight=true` выделяет совпадения тегами `<em>`.",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/search/search__search"
+        }
       }
     },
     "/v1/spaces": {
       "get": {
         "operationId": "list_spaces",
-        "summary": "Get Spaces",
+        "summary": "Пространства организации",
         "parameters": [
           {
             "in": "query",
@@ -3070,7 +3398,8 @@
               ],
               "title": "Slugs"
             },
-            "required": false
+            "required": false,
+            "description": "Вернуть только разделы с этими slug, через запятую."
           },
           {
             "in": "query",
@@ -3086,7 +3415,8 @@
               ],
               "title": "Is Personal"
             },
-            "required": false
+            "required": false,
+            "description": "`true` — только личные разделы, `false` — только общие."
           },
           {
             "in": "query",
@@ -3100,7 +3430,7 @@
               "type": "integer"
             },
             "required": false,
-            "description": "Число результатов на странице выдачи."
+            "description": "Число результатов на странице выдачи. Ответ может содержать меньше; выдача закончилась, когда `next_cursor` равен null."
           },
           {
             "in": "query",
@@ -3116,7 +3446,8 @@
               ],
               "title": "Cursor"
             },
-            "required": false
+            "required": false,
+            "description": "Курсор страницы выдачи: `next_cursor` (или `prev_cursor`) из предыдущего ответа. Без параметра возвращается первая страница."
           },
           {
             "in": "query",
@@ -3126,7 +3457,8 @@
               "title": "Show All",
               "type": "boolean"
             },
-            "required": false
+            "required": false,
+            "description": "Если `true`, администратор получает и разделы, недоступные ему по обычным правам."
           }
         ],
         "responses": {
@@ -3141,12 +3473,15 @@
             }
           }
         },
-        "description": "Возвращает разделы организации, доступные текущему пользователю, вместе с их ролями",
+        "description": "Возвращает разделы (пространства) организации, доступные текущему пользователю, с его ролями. `slugs` — фильтр по slug через запятую, `is_personal` — только личные или только общие. Выдача постраничная: `cursor` и `page_size`. Операции нет в справочнике Wiki API: описание составлено по официальной OpenAPI-спецификации, поведение может отличаться и меняться без предупреждения.",
         "tags": [
           "extra"
         ],
         "x-upstream-operation-id": "wiki_api_b2b_v1_spaces_views_spaces_list_view",
-        "x-access-level": "read"
+        "x-access-level": "read",
+        "externalDocs": {
+          "url": "https://yandex.ru/support/wiki/ru/api-ref/index"
+        }
       }
     }
   },
@@ -7997,14 +8332,87 @@
         ],
         "title": "SpaceSchema",
         "type": "object"
+      },
+      "PageUpdateRequest": {
+        "title": "PageUpdateRequest",
+        "description": "Тело `update_page`: схема официальной спецификации и поле `revision` из справочника.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PageUpdateSchema"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "string",
+                "description": "Версия страницы, на которой основано изменение. Если страницу успели изменить, вернётся ошибка конфликта."
+              }
+            }
+          }
+        ]
+      },
+      "PageAppendContentRequest": {
+        "title": "PageAppendContentRequest",
+        "description": "Тело `append_page_content`: схема официальной спецификации и поле `revision` из справочника.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PageAppendContentSchema"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "string",
+                "description": "Версия страницы, на которой основано изменение. Если страницу успели изменить, вернётся ошибка конфликта."
+              }
+            }
+          }
+        ]
+      }
+    },
+    "securitySchemes": {
+      "OAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "OAuth-токен пользователя в формате `OAuth <токен>`. Подходит для организаций Яндекс 360 для бизнеса и Yandex Identity Hub. Заголовок подставляет сервер из профиля, агент его не передаёт."
+      },
+      "IamToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "IAM-токен пользователя в формате `Bearer <IAM-токен>`, только для организаций Yandex Cloud; действует не больше 12 часов. Сервисный аккаунт Yandex Cloud не подходит. Заголовок подставляет сервер, агент его не передаёт."
+      }
+    },
+    "parameters": {
+      "XOrgId": {
+        "name": "X-Org-Id",
+        "in": "header",
+        "required": false,
+        "description": "Идентификатор организации Яндекс 360 для бизнеса. В запросе нужен ровно один из заголовков: `X-Org-Id` или `X-Cloud-Org-Id`. Подставляет сервер из профиля, агент его не передаёт.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "XCloudOrgId": {
+        "name": "X-Cloud-Org-Id",
+        "in": "header",
+        "required": false,
+        "description": "Идентификатор организации Yandex Identity Hub (Yandex Cloud). В запросе нужен ровно один из заголовков: `X-Org-Id` или `X-Cloud-Org-Id`. Подставляет сервер из профиля, агент его не передаёт.",
+        "schema": {
+          "type": "string"
+        }
       }
     }
   },
-  "servers": [],
+  "servers": [
+    {
+      "url": "https://api.wiki.yandex.net"
+    }
+  ],
   "tags": [
     {
       "name": "pages",
-      "description": "Страницы: чтение, создание, правка, удаление, подстраницы, поиск",
+      "description": "Страницы: чтение, создание, правка, удаление и восстановление, копирование, подстраницы, поиск, текущий пользователь",
       "x-default-enabled": true
     },
     {
@@ -8024,13 +8432,25 @@
     },
     {
       "name": "access",
-      "description": "Права доступа к страницам",
+      "description": "Персональные права доступа к страницам",
       "x-default-enabled": false
     },
     {
       "name": "extra",
-      "description": "Операции, которых нет в справочнике Wiki API",
+      "description": "Операции из официальной спецификации, которых нет в справочнике Wiki API",
       "x-default-enabled": false
+    }
+  ],
+  "externalDocs": {
+    "description": "Справочник API Яндекс Вики",
+    "url": "https://yandex.ru/support/wiki/ru/api-ref/about"
+  },
+  "security": [
+    {
+      "OAuth": []
+    },
+    {
+      "IamToken": []
     }
   ]
 }
