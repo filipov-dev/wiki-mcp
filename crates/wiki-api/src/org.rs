@@ -126,6 +126,16 @@ impl From<Organization> for RawOrganization {
     }
 }
 
+/// Организация профиля в виде, который принимает исполнитель запросов.
+impl From<&Organization> for crate::executor::OrgId {
+    fn from(org: &Organization) -> Self {
+        match org.kind() {
+            OrgKind::Yandex360 => Self::Yandex360(org.id().to_owned()),
+            OrgKind::Cloud => Self::Cloud(org.id().to_owned()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +174,19 @@ mod tests {
         assert!(serde_json::from_value::<Organization>(bad).is_err());
         let unknown = serde_json::json!({"type": "other", "id": "1"});
         assert!(serde_json::from_value::<Organization>(unknown).is_err());
+    }
+
+    #[test]
+    fn converts_to_executor_org() {
+        use crate::executor::OrgId;
+
+        let org = Organization::new(OrgKind::Yandex360, "123").unwrap();
+        let id = OrgId::from(&org);
+        assert_eq!(id, OrgId::Yandex360("123".into()));
+        assert_eq!(id.header_name(), org.kind().header_name());
+        let org = Organization::new(OrgKind::Cloud, "bpf").unwrap();
+        let id = OrgId::from(&org);
+        assert_eq!(id, OrgId::Cloud("bpf".into()));
+        assert_eq!(id.header_name(), org.kind().header_name());
     }
 }
