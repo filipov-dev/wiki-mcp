@@ -316,7 +316,8 @@ pub struct ApiResponse {
 /// Ответ Wiki со статусом не 2xx.
 ///
 /// Wiki возвращает ошибки в виде `{"error_code": "...", "debug_message": "...",
-/// "details": {...}}`; разобранные поля лежат в `error_code`, `debug_message` и `details`,
+/// "message": "...", "details": {...}}`; разобранные поля лежат в `error_code`,
+/// `debug_message`, `message` и `details`,
 /// исходный текст (обрезанный до [`ERROR_BODY_LIMIT`]) — в `body`. Токен из текстов
 /// вырезан.
 #[derive(Debug, Clone, PartialEq)]
@@ -326,6 +327,9 @@ pub struct HttpError {
     pub error_code: Option<String>,
     /// Пояснение Wiki для разработчика.
     pub debug_message: Option<String>,
+    /// Понятное пользователю сообщение Wiki на его языке, например у `VALIDATION_ERROR`:
+    /// «url: Строка не соответствует шаблону».
+    pub message: Option<String>,
     /// Подробности как есть, например ошибки проверки полей тела запроса.
     pub details: Option<Value>,
     pub body: String,
@@ -345,6 +349,7 @@ impl fmt::Display for HttpError {
         let mut parts: Vec<String> = Vec::new();
         parts.extend(self.error_code.iter().cloned());
         parts.extend(self.debug_message.iter().cloned());
+        parts.extend(self.message.iter().cloned());
         if let Some(details) = self.details.as_ref().filter(|d| !is_empty_value(d)) {
             parts.push(format!("details: {details}"));
         }
@@ -643,6 +648,7 @@ impl ApiClient {
             status: status.as_u16(),
             error_code: None,
             debug_message: None,
+            message: None,
             details: None,
             body: String::new(),
             retry_after: retry_after.map(|d| d.as_secs()),
@@ -658,6 +664,7 @@ impl ApiClient {
                     let parsed = parse_wiki_error(&value);
                     error.error_code = parsed.error_code.map(|s| self.redact(s));
                     error.debug_message = parsed.debug_message.map(|s| self.redact(s));
+                    error.message = parsed.message.map(|s| self.redact(s));
                     error.details = parsed.details.map(|v| self.redact_value(v));
                 }
                 let mut text = lossy_prefix(&bytes).trim().to_string();
@@ -859,10 +866,11 @@ fn content_type(response: &reqwest::Response) -> Option<String> {
 struct WikiError {
     error_code: Option<String>,
     debug_message: Option<String>,
+    message: Option<String>,
     details: Option<Value>,
 }
 
-/// Поля `error_code`, `debug_message` и `details` из ответа Wiki с ошибкой. Пустые строки
+/// Поля `error_code`, `debug_message`, `message` и `details` из ответа Wiki с ошибкой. Пустые строки
 /// и `null` отбрасываются; нестроковые значения кода и сообщения переводятся в текст.
 fn parse_wiki_error(value: &Value) -> WikiError {
     let text = |key: &str| {
@@ -878,6 +886,7 @@ fn parse_wiki_error(value: &Value) -> WikiError {
     WikiError {
         error_code: text("error_code"),
         debug_message: text("debug_message"),
+        message: text("message"),
         details: value.get("details").filter(|d| !is_empty_value(d)).cloned(),
     }
 }
@@ -1352,10 +1361,15 @@ mod tests {
         let parsed = parse_wiki_error(&serde_json::json!({
             "error_code": "VALIDATION_ERROR",
             "debug_message": " Validation failed ",
+            "message": "url: Строка не соответствует шаблону",
             "details": {"body": {"title": [{"debug_message": "field required"}]}}
         }));
         assert_eq!(parsed.error_code.as_deref(), Some("VALIDATION_ERROR"));
         assert_eq!(parsed.debug_message.as_deref(), Some("Validation failed"));
+        assert_eq!(
+            parsed.message.as_deref(),
+            Some("url: Строка не соответствует шаблону")
+        );
         assert_eq!(
             parsed.details,
             Some(serde_json::json!({"body": {"title": [{"debug_message": "field required"}]}}))
@@ -1363,7 +1377,7 @@ mod tests {
 
         // Пустые поля и посторонний JSON не дают разобранных полей.
         let empty = parse_wiki_error(&serde_json::json!({
-            "error_code": "", "debug_message": null, "details": {}
+            "error_code": "", "debug_message": null, "message": " ", "details": {}
         }));
         assert_eq!(empty, WikiError::default());
         assert_eq!(

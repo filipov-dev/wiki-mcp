@@ -1,4 +1,85 @@
 //! Ядро MCP-сервера Yandex Wiki: регистрация инструментов, уровни доступа и
 //! инструкции для агентов. Не зависит от транспорта (stdio или HTTP).
+//!
+//! - [`server`] — обработчик `rmcp` ([`WikiServer`]) и инструкции для агента;
+//! - [`registry`] — какие инструменты регистрируются при заданных [`ServerOptions`];
+//! - [`request`] — сборка запроса к API из аргументов инструмента;
+//! - [`response`] — представление ответа API в результате инструмента;
+//! - [`error`] — ошибки вызова с текстом для агента;
+//! - [`toolsets`] — наборы инструментов (`--toolsets`) и наборы по умолчанию.
+//!
+//! Транспорт (stdio, позже HTTP) подключается в бинарнике `wiki-mcp`. Ядро о транспорте знает
+//! две вещи, обе в настройках: работает ли сервер на машине агента
+//! ([`ServerOptions::local_machine`]) и откуда брать токен ([`TokenSource`]).
 
+pub mod error;
+pub mod registry;
+pub mod request;
+pub mod response;
+pub mod server;
+pub mod toolsets;
+
+pub use error::ToolError;
+pub use registry::{RegisteredTool, ToolKind, ToolRegistry, access_name};
+pub use server::{RequestAuth, RequestCredentialsFn, SERVER_NAME, TokenSource, WikiServer};
+pub use toolsets::{
+    ALL_TOOLSETS, Toolset, available_toolsets, default_toolsets, effective_toolsets,
+    normalize_toolsets,
+};
 pub use wiki_api;
+
+use wiki_api::AccessLevel;
+
+/// Настройки MCP-сервера.
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// Максимальный разрешённый уровень доступа. Инструменты выше него не регистрируются.
+    pub max_access: AccessLevel,
+    /// Включённые наборы инструментов (slug, уже проверенные [`normalize_toolsets`]).
+    /// `None` или пустой список — наборы по умолчанию ([`default_toolsets`]).
+    pub toolsets: Option<Vec<String>>,
+    /// Сервер работает на машине агента (stdio).
+    ///
+    /// `false` — сервер удалённый (HTTP-режим): файлы машины сервера не имеют отношения
+    /// к агенту, а токен приходит с каждым запросом ([`TokenSource::PerRequest`]).
+    pub local_machine: bool,
+    /// Профиль токена, с которым запущен сервер; подставляется в подсказки инструкций
+    /// (`wiki-mcp auth login --profile …`).
+    pub profile: Option<String>,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            max_access: AccessLevel::Read,
+            toolsets: None,
+            local_machine: true,
+            profile: None,
+        }
+    }
+}
+
+/// Уровень доступа по флагам `--allow-write` и `--allow-destructive`: удаление подразумевает
+/// запись. Единое правило для `serve`, статуса и профилей.
+pub fn access_from_flags(allow_write: bool, allow_destructive: bool) -> AccessLevel {
+    if allow_destructive {
+        AccessLevel::Destructive
+    } else if allow_write {
+        AccessLevel::Write
+    } else {
+        AccessLevel::Read
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destructive_implies_write() {
+        assert_eq!(access_from_flags(false, false), AccessLevel::Read);
+        assert_eq!(access_from_flags(true, false), AccessLevel::Write);
+        assert_eq!(access_from_flags(false, true), AccessLevel::Destructive);
+        assert_eq!(access_from_flags(true, true), AccessLevel::Destructive);
+    }
+}

@@ -1,7 +1,6 @@
 //! Бинарник `wiki-mcp`: CLI и транспорт MCP-сервера Yandex Wiki.
 //!
-//! `main` только разбирает аргументы и вызывает модуль подкоманды из [`cli`]. Подкоманда
-//! `serve` появится вместе с сервером.
+//! `main` только разбирает аргументы и вызывает модуль подкоманды из [`cli`].
 
 mod browser;
 mod cli;
@@ -24,6 +23,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the MCP server over stdio.
+    Serve(cli::serve::ServeArgs),
     /// Manage stored tokens and Wiki organizations of profiles.
     #[command(subcommand)]
     Auth(cli::auth::AuthCommand),
@@ -40,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
     // Спецификация встроена в бинарник; ссылка на неё не даёт линковщику её выбросить.
     let _ = wiki_mcp_core::wiki_api::OPENAPI_JSON.len();
     match Cli::parse().command {
+        Command::Serve(args) => cli::serve::run(args).await,
         Command::Auth(command) => cli::auth::run(command).await,
         Command::Connect(args) => cli::connect::run(args).await,
     }
