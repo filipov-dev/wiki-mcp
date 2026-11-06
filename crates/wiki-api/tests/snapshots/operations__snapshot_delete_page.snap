@@ -1,0 +1,52 @@
+---
+source: crates/wiki-api/tests/operations.rs
+expression: "snapshot_view(op(\"delete_page\"))"
+---
+{
+  "access": "Destructive",
+  "body": null,
+  "description": "",
+  "docs_url": null,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "idx": {
+        "description": "idx",
+        "type": "integer"
+      },
+      "recursive": {
+        "default": false,
+        "description": "recursive",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "idx"
+    ],
+    "type": "object"
+  },
+  "method": "DELETE",
+  "params": [
+    {
+      "description": "idx",
+      "location": "Path",
+      "name": "idx",
+      "required": true,
+      "value_type": "Integer"
+    },
+    {
+      "description": "recursive",
+      "location": "Query",
+      "name": "recursive",
+      "required": false,
+      "value_type": "Boolean"
+    }
+  ],
+  "path": "/v1/pages/{idx}",
+  "response": "Json",
+  "summary": "Delete Page View",
+  "tool_description": "Delete Page View",
+  "tool_name": "delete_page",
+  "toolset": "pages",
+  "upstream_operation_id": "wiki_api_b2b_v1_pages_page_delete_view_delete_page_view"
+}

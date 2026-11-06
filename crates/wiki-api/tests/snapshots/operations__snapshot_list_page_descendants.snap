@@ -1,0 +1,104 @@
+---
+source: crates/wiki-api/tests/operations.rs
+expression: "snapshot_view(op(\"list_page_descendants\"))"
+---
+{
+  "access": "Read",
+  "body": null,
+  "description": "Возвращает потомков страницы по slug.",
+  "docs_url": null,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "actuality": {
+        "description": "actuality",
+        "enum": [
+          "actual",
+          "obsolete"
+        ],
+        "type": "string"
+      },
+      "cursor": {
+        "description": "cursor",
+        "type": "string"
+      },
+      "include_self": {
+        "default": false,
+        "description": "include_self",
+        "type": "boolean"
+      },
+      "page_size": {
+        "default": 50,
+        "description": "Число результатов на странице выдачи.",
+        "maximum": 100,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "show_all": {
+        "default": false,
+        "description": "show_all",
+        "type": "boolean"
+      },
+      "slug": {
+        "description": "slug",
+        "type": "string"
+      }
+    },
+    "required": [
+      "slug"
+    ],
+    "type": "object"
+  },
+  "method": "GET",
+  "params": [
+    {
+      "description": "slug",
+      "location": "Query",
+      "name": "slug",
+      "required": true,
+      "value_type": "String"
+    },
+    {
+      "description": "include_self",
+      "location": "Query",
+      "name": "include_self",
+      "required": false,
+      "value_type": "Boolean"
+    },
+    {
+      "description": "actuality",
+      "location": "Query",
+      "name": "actuality",
+      "required": false,
+      "value_type": "String"
+    },
+    {
+      "description": "Число результатов на странице выдачи.",
+      "location": "Query",
+      "name": "page_size",
+      "required": false,
+      "value_type": "Integer"
+    },
+    {
+      "description": "cursor",
+      "location": "Query",
+      "name": "cursor",
+      "required": false,
+      "value_type": "String"
+    },
+    {
+      "description": "show_all",
+      "location": "Query",
+      "name": "show_all",
+      "required": false,
+      "value_type": "Boolean"
+    }
+  ],
+  "path": "/v1/pages/descendants",
+  "response": "Json",
+  "summary": "Get Page Descendants by Slug",
+  "tool_description": "Get Page Descendants by Slug\n\nВозвращает потомков страницы по slug.",
+  "tool_name": "list_page_descendants",
+  "toolset": "pages",
+  "upstream_operation_id": "wiki_api_b2b_v1_pages_descendants_view_descendants_by_slug_view"
+}

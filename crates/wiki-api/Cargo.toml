@@ -18,7 +18,11 @@ tokio = { version = "1.54.1", features = ["fs", "io-util", "time"] }
 tracing = "0.1.44"
 url = "2.5.8"
 
+[build-dependencies]
+serde_json = "1.0.154"
+
 [dev-dependencies]
+insta = { version = "1.49.0", features = ["json"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6.5"

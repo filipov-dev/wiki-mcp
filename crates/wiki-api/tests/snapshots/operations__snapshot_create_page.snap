@@ -1,0 +1,127 @@
+---
+source: crates/wiki-api/tests/operations.rs
+expression: "snapshot_view(op(\"create_page\"))"
+---
+{
+  "access": "Write",
+  "body": "Json",
+  "description": "",
+  "docs_url": null,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "JSON request body.",
+        "properties": {
+          "access_policy": {
+            "anyOf": [
+              {
+                "properties": {
+                  "access_type": {
+                    "enum": [
+                      "inherited",
+                      "all_staff",
+                      "custom"
+                    ],
+                    "type": "string"
+                  },
+                  "all_staff_role": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "reader",
+                          "editor",
+                          "extra_editor"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Роль для доступа \"всем штатным сотрудникам\" (временно доступна только роль editor)"
+                  }
+                },
+                "required": [
+                  "access_type"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Настройки доступа к странице"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "slug": {
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "slug"
+        ],
+        "type": "object"
+      },
+      "fields": {
+        "description": "fields",
+        "type": "string"
+      },
+      "is_silent": {
+        "default": false,
+        "description": "Не отправлять уведомление о создании страницы подписчикам",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "body"
+    ],
+    "type": "object"
+  },
+  "method": "POST",
+  "params": [
+    {
+      "description": "fields",
+      "location": "Query",
+      "name": "fields",
+      "required": false,
+      "value_type": "String"
+    },
+    {
+      "description": "Не отправлять уведомление о создании страницы подписчикам",
+      "location": "Query",
+      "name": "is_silent",
+      "required": false,
+      "value_type": "Boolean"
+    },
+    {
+      "description": "JSON request body.",
+      "location": "Body",
+      "name": "body",
+      "required": true,
+      "value_type": "Object"
+    }
+  ],
+  "path": "/v1/pages",
+  "response": "Json",
+  "summary": "Create Page",
+  "tool_description": "Create Page",
+  "tool_name": "create_page",
+  "toolset": "pages",
+  "upstream_operation_id": "wiki_api_b2b_v1_pages_page_create_view_create_page_view"
+}

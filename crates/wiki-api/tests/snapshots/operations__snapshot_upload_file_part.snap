@@ -1,0 +1,55 @@
+---
+source: crates/wiki-api/tests/operations.rs
+expression: "snapshot_view(op(\"upload_file_part\"))"
+---
+{
+  "access": "Write",
+  "body": null,
+  "description": "Все куски кроме последнего должны быть >=5mb",
+  "docs_url": null,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "part_number": {
+        "description": "part_number",
+        "maximum": 10000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "session_id": {
+        "description": "session_id",
+        "format": "uuid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "session_id",
+      "part_number"
+    ],
+    "type": "object"
+  },
+  "method": "PUT",
+  "params": [
+    {
+      "description": "session_id",
+      "location": "Path",
+      "name": "session_id",
+      "required": true,
+      "value_type": "String"
+    },
+    {
+      "description": "part_number",
+      "location": "Query",
+      "name": "part_number",
+      "required": true,
+      "value_type": "Integer"
+    }
+  ],
+  "path": "/v1/upload_sessions/{session_id}/upload_part",
+  "response": "Json",
+  "summary": "Upload Part View",
+  "tool_description": "Upload Part View\n\nВсе куски кроме последнего должны быть >=5mb",
+  "tool_name": "upload_file_part",
+  "toolset": "attachments",
+  "upstream_operation_id": "wiki_api_v2_public_upload_sessions_views_upload_part_view"
+}

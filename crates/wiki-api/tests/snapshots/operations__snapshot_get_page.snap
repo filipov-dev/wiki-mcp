@@ -1,0 +1,74 @@
+---
+source: crates/wiki-api/tests/operations.rs
+expression: "snapshot_view(op(\"get_page\"))"
+---
+{
+  "access": "Read",
+  "body": null,
+  "description": "Возвращает детали страницы\n- `slug` - ненормализованный slug страницы, например users/something/абв\n- `fields` - желаемые дополнительные блоки, через запятую; см. описание формата ответа за деталями\n- `raise_on_redirect` - если на странице установлен редирект, будет взведена ошибка",
+  "docs_url": null,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "fields": {
+        "description": "fields",
+        "type": "string"
+      },
+      "raise_on_redirect": {
+        "default": false,
+        "description": "raise_on_redirect",
+        "type": "boolean"
+      },
+      "revision_id": {
+        "description": "revision_id",
+        "type": "integer"
+      },
+      "slug": {
+        "description": "slug",
+        "type": "string"
+      }
+    },
+    "required": [
+      "slug"
+    ],
+    "type": "object"
+  },
+  "method": "GET",
+  "params": [
+    {
+      "description": "slug",
+      "location": "Query",
+      "name": "slug",
+      "required": true,
+      "value_type": "String"
+    },
+    {
+      "description": "raise_on_redirect",
+      "location": "Query",
+      "name": "raise_on_redirect",
+      "required": false,
+      "value_type": "Boolean"
+    },
+    {
+      "description": "revision_id",
+      "location": "Query",
+      "name": "revision_id",
+      "required": false,
+      "value_type": "Integer"
+    },
+    {
+      "description": "fields",
+      "location": "Query",
+      "name": "fields",
+      "required": false,
+      "value_type": "String"
+    }
+  ],
+  "path": "/v1/pages",
+  "response": "Json",
+  "summary": "Get Page Details View",
+  "tool_description": "Get Page Details View\n\nВозвращает детали страницы\n- `slug` - ненормализованный slug страницы, например users/something/абв\n- `fields` - желаемые дополнительные блоки, через запятую; см. описание формата ответа за деталями\n- `raise_on_redirect` - если на странице установлен редирект, будет взведена ошибка",
+  "tool_name": "get_page",
+  "toolset": "pages",
+  "upstream_operation_id": "wiki_api_v2_public_pages_page_details_view_get_page_details_view"
+}

@@ -1,0 +1,225 @@
+---
+source: crates/wiki-api/tests/operations.rs
+expression: "snapshot_view(op(\"search\"))"
+---
+{
+  "access": "Read",
+  "body": "Json",
+  "description": "",
+  "docs_url": null,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "JSON request body.",
+        "properties": {
+          "cursor": {
+            "default": 1,
+            "description": "Курсор для получения страницы выдачи",
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "filters": {
+            "anyOf": [
+              {
+                "properties": {
+                  "authors": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "properties": {
+                            "cloud_uid": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "uid": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "cluster": {
+                    "anyOf": [
+                      {
+                        "maxLength": 255,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "created_at": {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "from": {
+                            "anyOf": [
+                              {
+                                "format": "date-time",
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "to": {
+                            "anyOf": [
+                              {
+                                "format": "date-time",
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "modified_at": {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "from": {
+                            "anyOf": [
+                              {
+                                "format": "date-time",
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "to": {
+                            "anyOf": [
+                              {
+                                "format": "date-time",
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "show_obsolete": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "type": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "file",
+                          "page"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "highlight": {
+            "default": false,
+            "description": "Обернуть совпадения в теги <em>...<\\em>",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Число результатов на странице выдачи",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "order_by": {
+            "allOf": [
+              {
+                "enum": [
+                  "relevancy",
+                  "creation_date",
+                  "modified_date"
+                ],
+                "type": "string"
+              }
+            ],
+            "default": "relevancy"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "required": [
+      "body"
+    ],
+    "type": "object"
+  },
+  "method": "POST",
+  "params": [
+    {
+      "description": "JSON request body.",
+      "location": "Body",
+      "name": "body",
+      "required": true,
+      "value_type": "Object"
+    }
+  ],
+  "path": "/v1/search",
+  "response": "Json",
+  "summary": "Search View",
+  "tool_description": "Search View",
+  "tool_name": "search",
+  "toolset": "pages",
+  "upstream_operation_id": "wiki_api_b2b_v1_search_views_search_view"
+}

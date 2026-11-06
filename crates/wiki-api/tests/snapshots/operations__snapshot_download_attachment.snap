@@ -1,0 +1,52 @@
+---
+source: crates/wiki-api/tests/operations.rs
+expression: "snapshot_view(op(\"download_attachment\"))"
+---
+{
+  "access": "Read",
+  "body": null,
+  "description": "Скачать файл по перманентному ID",
+  "docs_url": null,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "file_id": {
+        "description": "file_id",
+        "type": "integer"
+      },
+      "idx": {
+        "description": "idx",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "idx",
+      "file_id"
+    ],
+    "type": "object"
+  },
+  "method": "GET",
+  "params": [
+    {
+      "description": "idx",
+      "location": "Path",
+      "name": "idx",
+      "required": true,
+      "value_type": "Integer"
+    },
+    {
+      "description": "file_id",
+      "location": "Path",
+      "name": "file_id",
+      "required": true,
+      "value_type": "Integer"
+    }
+  ],
+  "path": "/v1/pages/{idx}/attachments/{file_id}/download",
+  "response": "Binary",
+  "summary": "Download By File Id View",
+  "tool_description": "Download By File Id View\n\nСкачать файл по перманентному ID",
+  "tool_name": "download_attachment",
+  "toolset": "attachments",
+  "upstream_operation_id": "wiki_api_v2_public_pages_attachments_views_download_by_file_id_view"
+}
