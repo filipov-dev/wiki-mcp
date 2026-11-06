@@ -1,19 +1,24 @@
-//! `wiki-mcp serve` — запуск MCP-сервера через stdio.
+//! `wiki-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http`).
 //!
-//! stdout занят протоколом MCP, всё остальное (логи, ошибки запуска) — только в stderr.
+//! stdio: stdout занят протоколом MCP, всё остальное (логи, ошибки запуска) — только в stderr.
 //! Токен и организация берутся только из профиля: токен — из системного хранилища, тип
 //! токена и организация — из `profiles.toml`. Переменные окружения токен не задают.
 //!
-//! HTTP-режим появится отдельно: ядро уже умеет брать токен из каждого запроса
-//! (`TokenSource::PerRequest`) и работать без локальных файлов (`ServerOptions::local_machine`);
-//! здесь для него понадобятся флаги, своя настройка без профиля и HTTP-транспорт.
+//! HTTP ([`http_server`]): профилей и хранилища нет, токен (и организация, если её не задаёт
+//! флаг сервера) приходит в заголовках каждого запроса агента и нигде не сохраняется.
+//! Уровень доступа и наборы — только флагами командной строки, локальные файлы выключены
+//! (`ServerOptions::local_machine = false`).
 //!
 //! `serve --status` печатает действующие настройки (профиль, тип токена, организация, уровень
 //! доступа, наборы, разрешённые каталоги) и выходит, не запуская сервер и не обращаясь к API.
+//! С `--http` он недоступен: у HTTP-сервера нет профиля, а все его настройки — флаги запуска.
 //!
 //! Локальные файлы (загрузка части файла, скачивание вложений в `save_to`) разрешены только
 //! в рабочем каталоге, временном каталоге и каталогах `--allow-path` (`FilePolicy`).
 
+mod http_server;
+
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -22,9 +27,9 @@ use clap::Args;
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
 use tracing_subscriber::EnvFilter;
-use wiki_api::AccessLevel;
 use wiki_api::auth::{KEYRING_SERVICE, KeyringStore, TokenStore};
 use wiki_api::executor::{ApiClient, ClientConfig, Credentials, OrgId};
+use wiki_api::{AccessLevel, OrgKind, Organization};
 use wiki_mcp_core::{
     ALL_TOOLSETS, FilePolicy, ServerOptions, ToolRegistry, WikiServer, access_from_flags,
     access_name, default_toolsets, normalize_toolsets,
@@ -67,10 +72,21 @@ nothing private there. Paths are checked after resolving `..` and symbolic links
 leads outside these directories is rejected, and existing files are never overwritten.
 
 Logs go to stderr only (stdout carries the MCP protocol). The level comes from --log-level, \
-otherwise from RUST_LOG, otherwise `warn`.")]
+otherwise from RUST_LOG, otherwise `warn`.
+
+HTTP mode (--http): the server listens on --listen (default 127.0.0.1:8767) and serves MCP at \
+/mcp (Streamable HTTP, stateless, JSON responses) and a health check at /health. There are no \
+profiles and no stored tokens: every request must carry the agent's Wiki token in \
+`Authorization: OAuth <token>` (OAuth token) or `Authorization: Bearer <token>` (Yandex Cloud \
+IAM token), and the organization in `X-Org-Id` or `X-Cloud-Org-Id` unless the server is bound \
+to one with --org-id or --cloud-org-id (then a different organization in a request is \
+rejected). Access level and toolsets come from the command line only. Local files are \
+disabled: there are no upload and download tools. The Host header must be a loopback name, the \
+--listen address or an --allowed-host; browser requests are rejected unless their Origin is \
+allowed with --allowed-origin. Outside loopback, put the server behind a TLS reverse proxy.")]
 pub struct ServeArgs {
-    /// Profile with the token and organization [default: default].
-    #[arg(long)]
+    /// Profile with the token and organization [default: default]. Not available with --http.
+    #[arg(long, conflicts_with = "http")]
     pub profile: Option<String>,
     /// Register tools that create or modify data.
     #[arg(long)]
@@ -82,7 +98,8 @@ pub struct ServeArgs {
     #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
     pub toolsets: Vec<String>,
     /// Extra directory that tools may read files from or save files to. Repeatable.
-    #[arg(long, value_name = "DIR")]
+    /// Not available with --http.
+    #[arg(long, value_name = "DIR", conflicts_with = "http")]
     pub allow_path: Vec<PathBuf>,
     /// Timeout of one API request, in seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
@@ -94,9 +111,39 @@ pub struct ServeArgs {
     #[arg(long, value_name = "LEVEL")]
     pub log_level: Option<String>,
     /// Print the effective profile, token type, organization, access level, toolsets and
-    /// allowed directories, then exit without starting the server.
-    #[arg(long)]
+    /// allowed directories, then exit without starting the server. Not available with --http.
+    #[arg(long, conflicts_with = "http")]
     pub status: bool,
+    /// Serve MCP over HTTP instead of stdio; each request carries the agent's token.
+    #[arg(long)]
+    pub http: bool,
+    /// Address and port to listen on in HTTP mode [default: 127.0.0.1:8767].
+    #[arg(long, value_name = "IP:PORT", requires = "http")]
+    pub listen: Option<SocketAddr>,
+    /// Extra allowed Host header value in HTTP mode: a name (any port) or name:port.
+    /// Repeatable.
+    #[arg(long, value_name = "HOST", requires = "http")]
+    pub allowed_host: Vec<String>,
+    /// Browser Origin allowed in HTTP mode, e.g. http://localhost:6274 (`:*` for any port).
+    /// Repeatable. Requests without an Origin header are always allowed.
+    #[arg(long, value_name = "ORIGIN", requires = "http")]
+    pub allowed_origin: Vec<String>,
+    /// HTTP mode: Yandex 360 for Business organization ID for every request (sent as
+    /// X-Org-Id). Requests may omit the organization header; another organization is rejected.
+    #[arg(
+        long,
+        value_name = "ID",
+        requires = "http",
+        conflicts_with = "cloud_org_id"
+    )]
+    pub org_id: Option<String>,
+    /// HTTP mode: Yandex Cloud Organization ID for every request (sent as X-Cloud-Org-Id).
+    #[arg(long, value_name = "ID", requires = "http")]
+    pub cloud_org_id: Option<String>,
+    /// Maximum size of an MCP request body in HTTP mode; larger requests get HTTP 413
+    /// [default: 1048576].
+    #[arg(long, value_name = "BYTES", requires = "http")]
+    pub max_request_bytes: Option<usize>,
 }
 
 impl ServeArgs {
@@ -112,6 +159,9 @@ impl ServeArgs {
         if self.max_response_bytes == 0 {
             bail!("--max-response-bytes must be greater than 0");
         }
+        if self.max_request_bytes == Some(0) {
+            bail!("--max-request-bytes must be greater than 0");
+        }
         validate_profile_name(self.profile())
     }
 }
@@ -119,6 +169,17 @@ impl ServeArgs {
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     init_logging(args.log_level.as_deref())?;
     args.validate()?;
+    if args.http {
+        let setup = HttpSetup::load(&args)?;
+        tracing::info!(
+            access = ?setup.options.max_access,
+            toolsets = ?setup.options.toolsets,
+            "настройки MCP-сервера Wiki (HTTP)"
+        );
+        let listen = setup.listen;
+        let (server, http) = setup.server()?;
+        return http_server::run(server, listen, http).await;
+    }
     let repo = ProfileRepo::open_default()?;
     if args.status {
         return status(&KeyringStore, &repo, &args, &mut TerminalUi);
@@ -201,6 +262,79 @@ impl Setup {
             .map_err(|err| anyhow!("cannot create the Wiki API client: {err}"))?;
         WikiServer::new(client, self.options, self.files).map_err(|err| anyhow!(err))
     }
+}
+
+/// Всё, что нужно для HTTP-режима: без профиля и хранилища, только флаги.
+pub struct HttpSetup {
+    pub options: ServerOptions,
+    /// Настройки общего клиента API — без токена и организации: на каждый вызов ядро делает
+    /// копию клиента с данными запроса агента.
+    pub config: ClientConfig,
+    pub listen: SocketAddr,
+    pub http: http_server::HttpOptions,
+}
+
+impl HttpSetup {
+    pub fn load(args: &ServeArgs) -> anyhow::Result<Self> {
+        args.validate()?;
+        let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
+        let options = ServerOptions {
+            max_access: access_from_flags(args.allow_write, args.allow_destructive),
+            toolsets: (!toolsets.is_empty()).then_some(toolsets),
+            // Сервер не на машине агента: файловых инструментов нет, инструкции — для HTTP.
+            local_machine: false,
+            profile: None,
+        };
+        let org = match (&args.org_id, &args.cloud_org_id) {
+            (Some(id), _) => Some(server_org(OrgKind::Yandex360, id, "--org-id")?),
+            (None, Some(id)) => Some(server_org(OrgKind::Cloud, id, "--cloud-org-id")?),
+            (None, None) => None,
+        };
+        let listen = match args.listen {
+            Some(listen) => listen,
+            None => http_server::DEFAULT_LISTEN
+                .parse()
+                .context("invalid default listen address")?,
+        };
+        let http = http_server::HttpOptions {
+            allowed_hosts: http_server::allowed_hosts(listen, &args.allowed_host),
+            allowed_origins: args.allowed_origin.clone(),
+            org,
+            max_request_bytes: args
+                .max_request_bytes
+                .unwrap_or(http_server::DEFAULT_MAX_REQUEST_BYTES),
+        };
+        // Организацию в каждый вызов подставляет слой HTTP (из заголовка запроса или флага).
+        let mut config = ClientConfig::new(None, None)
+            .map_err(|err| anyhow!("cannot configure the Wiki API client: {err}"))?;
+        config.timeout = Duration::from_secs(args.timeout);
+        config.max_response_bytes = args.max_response_bytes;
+        Ok(Self {
+            options,
+            config,
+            listen,
+            http,
+        })
+    }
+
+    pub fn server(self) -> anyhow::Result<(WikiServer, http_server::HttpOptions)> {
+        let client = ApiClient::new(self.config)
+            .map_err(|err| anyhow!("cannot create the Wiki API client: {err}"))?;
+        let server = WikiServer::with_token_source(
+            client,
+            self.options,
+            FilePolicy::disabled(),
+            http_server::token_source(),
+        )
+        .map_err(|err| anyhow!(err))?;
+        Ok((server, self.http))
+    }
+}
+
+/// Организация из флага сервера; значение в текст ошибки не попадает.
+fn server_org(kind: OrgKind, id: &str, flag: &str) -> anyhow::Result<OrgId> {
+    let org = Organization::new(kind, id).map_err(|err| anyhow!("{flag}: {err}"))?;
+    Ok(OrgId::from(&org))
 }
 
 /// Откуда взят уровень доступа или наборы.
@@ -366,8 +500,8 @@ mod tests {
     use clap::Parser;
     use rmcp::model::CallToolRequestParams;
     use serde_json::json;
+    use wiki_api::ApiToken;
     use wiki_api::auth::MemoryStore;
-    use wiki_api::{ApiToken, OrgKind, Organization};
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -380,10 +514,116 @@ mod tests {
         serve: ServeArgs,
     }
 
-    fn parse(args: &[&str]) -> ServeArgs {
+    fn try_parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
         let mut argv = vec!["serve"];
         argv.extend_from_slice(args);
-        Wrapper::try_parse_from(argv).unwrap().serve
+        Wrapper::try_parse_from(argv).map(|w| w.serve)
+    }
+
+    fn parse(args: &[&str]) -> ServeArgs {
+        try_parse(args).unwrap()
+    }
+
+    #[test]
+    fn http_flags() {
+        let args = parse(&[
+            "--http",
+            "--listen",
+            "0.0.0.0:9000",
+            "--allowed-host",
+            "mcp.example.com",
+            "--allowed-origin",
+            "http://localhost:6274",
+            "--allow-destructive",
+            "--toolsets",
+            "pages,access",
+            "--cloud-org-id",
+            "bpf-1",
+            "--max-request-bytes",
+            "4096",
+        ]);
+        let setup = HttpSetup::load(&args).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Destructive);
+        assert_eq!(
+            setup.options.toolsets,
+            Some(vec!["pages".to_owned(), "access".to_owned()])
+        );
+        assert!(!setup.options.local_machine);
+        assert_eq!(setup.options.profile, None);
+        assert_eq!(setup.listen, "0.0.0.0:9000".parse().unwrap());
+        assert_eq!(
+            setup.http.allowed_hosts,
+            ["localhost", "127.0.0.1", "::1", "mcp.example.com"]
+        );
+        assert_eq!(setup.http.allowed_origins, ["http://localhost:6274"]);
+        assert_eq!(setup.http.org, Some(OrgId::Cloud("bpf-1".into())));
+        assert_eq!(setup.http.max_request_bytes, 4096);
+        // У общего клиента нет ни токена, ни организации: они приходят с каждым запросом.
+        assert!(setup.config.credentials.is_none());
+        assert!(setup.config.org.is_none());
+        let (server, _) = setup.server().unwrap();
+        assert!(server.instructions().contains("HTTP mode"));
+        assert!(!server.registry().local_files());
+
+        let defaults = HttpSetup::load(&parse(&["--http"])).unwrap();
+        assert_eq!(defaults.listen, "127.0.0.1:8767".parse().unwrap());
+        assert_eq!(defaults.options.max_access, AccessLevel::Read);
+        assert_eq!(defaults.options.toolsets, None);
+        assert_eq!(defaults.http.org, None);
+        assert_eq!(defaults.http.allowed_origins, Vec::<String>::new());
+        assert_eq!(defaults.http.max_request_bytes, 1024 * 1024);
+
+        let org = HttpSetup::load(&parse(&["--http", "--org-id", " 12345 "])).unwrap();
+        assert_eq!(org.http.org, Some(OrgId::Yandex360("12345".into())));
+        let err = HttpSetup::load(&parse(&["--http", "--org-id", "a/b"]))
+            .err()
+            .unwrap();
+        assert!(err.to_string().starts_with("--org-id: "), "{err}");
+        assert!(!err.to_string().contains("a/b"), "{err}");
+        let err = HttpSetup::load(&parse(&["--http", "--max-request-bytes", "0"]))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("--max-request-bytes"), "{err}");
+        let err = HttpSetup::load(&parse(&["--http", "--toolsets", "repos"]))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("unknown toolset"), "{err}");
+    }
+
+    #[test]
+    fn http_rejects_local_only_flags() {
+        for extra in [
+            &["--profile", "codex"][..],
+            &["--allow-path", "/tmp"][..],
+            &["--status"][..],
+            &["--org-id", "1", "--cloud-org-id", "2"][..],
+        ] {
+            let mut argv = vec!["--http"];
+            argv.extend_from_slice(extra);
+            let err = try_parse(&argv).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{err}"
+            );
+        }
+        // Флаги HTTP без --http — ошибка, а не молчаливое игнорирование.
+        for flag in [
+            &["--listen", "127.0.0.1:1"][..],
+            &["--allowed-origin", "http://x"][..],
+            &["--allowed-host", "x"][..],
+            &["--org-id", "1"][..],
+            &["--cloud-org-id", "1"][..],
+            &["--max-request-bytes", "1"][..],
+        ] {
+            let err = try_parse(flag).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{err}"
+            );
+        }
+        assert!(try_parse(&["--http", "--listen", "localhost:80"]).is_err());
     }
 
     fn settings(write: bool, destructive: bool, toolsets: &[&str]) -> ProfileSettings {

@@ -1,7 +1,8 @@
 # CI для wiki-mcp-server.
 # PR и push в main: проверки Rust на Linux, статическая сборка под Linux (musl)
-# с запуском в Alpine и Debian slim, проверка install.sh и пробная сборка
-# universal-бинарника на self-hosted macOS-раннере (workflow verify).
+# с запуском в Alpine и Debian slim (stdio и HTTP-режим), проверка install.sh
+# и пробная сборка universal-бинарника на self-hosted macOS-раннере (workflow
+# verify).
 # Статическая сборка под aarch64 в verify не идёт: тот же тулчейн и Zig, что
 # у x86_64, запустить бинарник на раннере нельзя, а релиз собирает её сам
 # (release-linux-aarch64).
@@ -292,14 +293,20 @@ tasks:
           # Локальный «релиз» для install.sh: архив, SHA256SUMS и ветка install
           # локального bare-репозитория после update-installer.sh.
           - bash scripts/ci/install-fixture.sh target/musl-smoke/wiki-mcp linux-x86_64 target/install-fixture
+      # Сначала образ без изменений (musl-smoke.sh ничего не ставит), затем
+      # HTTP-режим: serve --http на loopback, проверки Host, Origin, 401, 400 и
+      # MCP initialize с фиктивным токеном (http-serve-smoke.sh ставит curl, в
+      # Debian slim ещё и ca-certificates).
       - name: alpine
         image: docker.io/library/alpine:3.22
         script:
           - sh scripts/ci/musl-smoke.sh target/musl-smoke/wiki-mcp
+          - sh scripts/ci/http-serve-smoke.sh target/musl-smoke/wiki-mcp
       - name: debian-slim
         image: docker.io/library/debian:bookworm-slim
         script:
           - sh scripts/ci/musl-smoke.sh target/musl-smoke/wiki-mcp
+          - sh scripts/ci/http-serve-smoke.sh target/musl-smoke/wiki-mcp
       # Хранилище токенов: Secret Service (gnome-keyring) ставится в чистый образ.
       - name: alpine-secret-service
         image: docker.io/library/alpine:3.22
