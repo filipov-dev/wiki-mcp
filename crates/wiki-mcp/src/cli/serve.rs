@@ -64,7 +64,7 @@ token is sent as `Authorization: OAuth <token>`, a Yandex Cloud IAM token as \
 `Authorization: Bearer <token>`. The token is never read from environment variables or \
 command-line arguments.
 
-Local files: file arguments of tools (`file` of upload_file_part, `save_to` for attachment \
+Local files: file arguments of tools (`file` of upload_attachment and upload_file_part, `save_to` for attachment \
 downloads) must be inside the server's working directory (unless it is the filesystem root or \
 the home directory), the system temp directory, or a directory given with --allow-path. The \
 temp directory is allowed for scratch files and downloads; other programs share it, so keep \
