@@ -62,6 +62,15 @@ wiki-mcp connect codex --allow-write
 
 Агенту, которому достаточно чтения, создайте приложение только с правом `wiki:read`: даже если сервер работает только на чтение, токен с правом записи опасен при утечке. Подробнее: [docs/oauth.md](docs/oauth.md).
 
+Федеративные и сервисные аккаунты Yandex Cloud подключаются без OAuth-приложения: сервер сам получает IAM-токены через `yc iam create-token` или по ключу сервисного аккаунта (ключ хранится в системном хранилище) и обновляет их до истечения срока.
+
+```bash
+wiki-mcp connect codex --service-account-key key.json --cloud-org-id <ID организации>
+wiki-mcp connect claude-code --iam-source yc --cloud-org-id <ID организации>
+```
+
+Подробнее: [docs/iam.md](docs/iam.md).
+
 ## Другие MCP-клиенты
 
 `connect` настраивает только Claude Code и Codex. Любой другой клиент со stdio-серверами подключается вручную:
@@ -115,6 +124,7 @@ claude mcp add --transport http wiki http://127.0.0.1:8767/mcp \
 
 - [Установка и обновление](docs/install.md)
 - [OAuth-приложение и токен](docs/oauth.md)
+- [IAM-токены: федеративные и сервисные аккаунты](docs/iam.md)
 - [Подключение к MCP-клиентам](docs/clients.md)
 - [HTTP-режим](docs/http.md)
 - [Справочник CLI](docs/cli.md)

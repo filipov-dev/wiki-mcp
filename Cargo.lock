@@ -3189,6 +3189,8 @@ dependencies = [
 name = "wiki-api"
 version = "0.1.1"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "bytes",
  "insta",
  "keyring",
@@ -3209,7 +3211,9 @@ name = "wiki-mcp"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "clap",
  "dirs",
  "futures-util",

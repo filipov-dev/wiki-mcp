@@ -33,6 +33,9 @@ wiki-mcp-core = { version = "0.1.1", path = "../wiki-mcp-core" }
 workspace = true
 
 [dev-dependencies]
+# Тестовые ключи сервисного аккаунта создаются в тестах, а не хранятся в репозитории.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.23.1"
 rmcp = { version = "3.8.0", default-features = false, features = ["client", "server"] }
 tempfile = "3.27.0"
 wiremock = "0.6.5"
