@@ -13,7 +13,7 @@ struct Cli {}
 fn main() -> anyhow::Result<()> {
     let _cli = Cli::parse();
     // Спецификация встроена в бинарник; ссылка на неё не даёт линковщику её выбросить.
-    let _ = wiki_mcp_core::wiki_api::UPSTREAM_OPENAPI_JSON.len();
+    let _ = wiki_mcp_core::wiki_api::OPENAPI_JSON.len();
     eprintln!("wiki-mcp: the MCP server is not implemented yet, see --help");
     Ok(())
 }
