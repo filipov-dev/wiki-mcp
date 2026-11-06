@@ -15,6 +15,11 @@
 //!
 //! Локальные файлы (загрузка части файла, скачивание вложений в `save_to`) разрешены только
 //! в рабочем каталоге, временном каталоге и каталогах `--allow-path` (`FilePolicy`).
+//!
+//! Пользовательские инструменты ([`crate::cli::tools`]) читаются при запуске: в stdio — файл
+//! пользователя и `--tools-file`, в HTTP — только `--tools-file`. Фильтры `jq` выполняются в
+//! дочернем процессе этого бинарника ([`crate::cli::jq_worker`]). Динамические наборы
+//! (`--dynamic-toolsets`) есть только в stdio: HTTP-режим не хранит сессий.
 
 mod http_server;
 
@@ -35,6 +40,7 @@ use wiki_mcp_core::{
     access_name, default_toolsets, normalize_toolsets,
 };
 
+use crate::cli::{jq_worker, tools};
 use crate::profiles::{
     DEFAULT_PROFILE, ProfileRepo, ProfileSettings, TokenType, load_profile_with,
     validate_profile_name,
@@ -57,6 +63,26 @@ and `extra` (operations missing from the Wiki API reference) toolsets are enable
 explicitly. --allow-destructive implies --allow-write; changing access rights needs \
 --allow-destructive. Use --toolsets all for every toolset; the error for an unknown name lists \
 the available ones.
+
+Dynamic toolsets: with --dynamic-toolsets the server starts with only `api_search`, \
+`api_request`, `list_toolsets`, `enable_toolset` and `disable_toolset`, plus the toolsets given \
+with --toolsets and the custom tools; the agent enables toolsets on demand (composite tools come \
+with their toolset: upload_attachment with attachments, wait_for_operation with pages) and the \
+client is notified that the tool list changed. The access level still applies. Use it with \
+clients that load all tool descriptions up front and reload the list on \
+`notifications/tools/list_changed`. Not available in HTTP mode, which keeps no sessions.
+
+Response filter: every API tool and `api_request` accept an optional `jq` argument (jaq \
+dialect) applied to the JSON response after credentials are redacted; --max-response-bytes then \
+limits the filtered result. Cursors of list responses (`next_cursor`, `prev_cursor`) are kept \
+next to the filter output. Filters run in a child process without environment, files or \
+network, with a timeout.
+
+Custom tools: tools defined in tools.toml next to profiles.toml (~/.config/wiki-mcp/tools.toml) \
+are registered when the file exists; files from other places (for example, a project \
+repository) only with --tools-file. A custom tool calls one API operation with fixed arguments \
+and an optional `jq` filter, and has the access level of that operation; toolsets do not limit \
+it. Check the files with `wiki-mcp tools check`.
 
 Token and organization: read only from the profile (the token from the system keychain, its \
 type and the organization from profiles.toml); store them with `wiki-mcp auth login`. An OAuth \
@@ -94,9 +120,18 @@ pub struct ServeArgs {
     /// Register tools that delete data or change access rights (implies --allow-write).
     #[arg(long)]
     pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable, or `all`.
+    /// Comma-separated toolsets to enable, or `all`. With --dynamic-toolsets: the toolsets
+    /// enabled at start.
     #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
     pub toolsets: Vec<String>,
+    /// Load toolsets on demand: start with only the search, request and toolset tools, and
+    /// let the agent enable toolsets with `enable_toolset`. Not available with --http.
+    #[arg(long, conflicts_with = "http")]
+    pub dynamic_toolsets: bool,
+    /// Additional custom tools file (same format as ~/.config/wiki-mcp/tools.toml).
+    /// Repeatable. In HTTP mode only these files are read.
+    #[arg(long, value_name = "PATH")]
+    pub tools_file: Vec<PathBuf>,
     /// Extra directory that tools may read files from or save files to. Repeatable.
     /// Not available with --http.
     #[arg(long, value_name = "DIR", conflicts_with = "http")]
@@ -174,6 +209,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         tracing::info!(
             access = ?setup.options.max_access,
             toolsets = ?setup.options.toolsets,
+            custom_tools = setup.options.custom_tools.len(),
             "настройки MCP-сервера Wiki (HTTP)"
         );
         let listen = setup.listen;
@@ -189,6 +225,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         profile = %setup.profile,
         access = ?setup.options.max_access,
         toolsets = ?setup.options.toolsets,
+        dynamic_toolsets = setup.options.dynamic_toolsets,
+        custom_tools = setup.options.custom_tools.len(),
         roots = %setup.files.describe_roots(),
         "запуск MCP-сервера Wiki"
     );
@@ -238,7 +276,9 @@ impl Setup {
         let profile_name = args.profile();
         let profile = load_profile_with(repo, store, profile_name)
             .with_context(|| format!("cannot load profile `{profile_name}`"))?;
-        let options = effective_options(args, &profile.settings)?;
+        let mut options = effective_options(args, &profile.settings)?;
+        options.custom_tools = tools::load(Some(&tools::user_tools_file(repo)), &args.tools_file)?;
+        options.jq = jq_worker::current_runner();
         let files = FilePolicy::with_defaults(&args.allow_path).map_err(|err| anyhow!(err))?;
         // Схема `Authorization` — по типу токена профиля.
         let credentials = match profile.settings.token_type {
@@ -284,6 +324,15 @@ impl HttpSetup {
             // Сервер не на машине агента: файловых инструментов нет, инструкции — для HTTP.
             local_machine: false,
             profile: None,
+            // Только явные файлы: HTTP-режим собирается из флагов, без каталога конфигурации.
+            // Это файлы оператора сервера, а не агента.
+            custom_tools: tools::load(None, &args.tools_file)?,
+            // Фильтры `jq` и здесь выполняются в отдельном процессе: это защита сервера от
+            // зависших фильтров, а не доступ к файлам.
+            jq: jq_worker::current_runner(),
+            // HTTP без сессий: включённые наборы негде хранить между запросами (флаг
+            // `--dynamic-toolsets` с `--http` отклоняет clap).
+            ..ServerOptions::default()
         };
         let org = match (&args.org_id, &args.cloud_org_id) {
             (Some(id), _) => Some(server_org(OrgKind::Yandex360, id, "--org-id")?),
@@ -401,8 +450,11 @@ fn effective_options(
     Ok(ServerOptions {
         max_access,
         toolsets,
+        dynamic_toolsets: args.dynamic_toolsets,
         local_machine: true,
         profile: Some(args.profile().to_owned()),
+        // Пользовательские инструменты и исполнитель `jq` заполняет `Setup::load`.
+        ..ServerOptions::default()
     })
 }
 
@@ -420,11 +472,15 @@ pub fn status(
     let has_token = store.contains(profile)?;
     let (access, access_source) = effective_access(args, &settings);
     let (toolsets, toolsets_source) = effective_toolsets(args, &settings)?;
+    let tools_file = tools::user_tools_file(repo);
     let options = ServerOptions {
         max_access: access,
         toolsets,
+        dynamic_toolsets: args.dynamic_toolsets,
+        custom_tools: tools::load(Some(&tools_file), &args.tools_file)?,
         local_machine: true,
         profile: Some(profile.to_owned()),
+        ..ServerOptions::default()
     };
     let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
     let files = FilePolicy::with_defaults(&args.allow_path).map_err(|err| anyhow!(err))?;
@@ -459,6 +515,8 @@ pub fn status(
     let enabled = registry.enabled_toolsets();
     let toolsets_text = if enabled.len() == wiki_api::spec::toolsets().len() {
         ALL_TOOLSETS.to_owned()
+    } else if enabled.is_empty() {
+        "none".to_owned()
     } else {
         enabled.join(",")
     };
@@ -472,13 +530,41 @@ pub fn status(
         .filter(|slug| !enabled.iter().any(|name| name == slug))
         .collect();
     if !disabled.is_empty() {
-        ui.say(&format!(
-            "Disabled:  {} (enable with --toolsets; default: {})",
-            disabled.join(","),
-            default_toolsets().join(",")
-        ));
+        // В динамическом режиме остальные наборы включает сам агент.
+        let hint = if options.dynamic_toolsets {
+            "the agent enables them with enable_toolset".to_owned()
+        } else {
+            format!(
+                "enable with --toolsets; default: {}",
+                default_toolsets().join(",")
+            )
+        };
+        ui.say(&format!("Disabled:  {} ({hint})", disabled.join(",")));
     }
+    ui.say(&format!(
+        "Dynamic:   {}",
+        if options.dynamic_toolsets {
+            format!("on ({})", Source::Flags.label())
+        } else {
+            "off".to_owned()
+        }
+    ));
     ui.say(&format!("Tools:     {}", registry.len()));
+    let custom_registered = options
+        .custom_tools
+        .iter()
+        .filter(|tool| registry.get(&tool.name).is_some())
+        .count();
+    ui.say(&format!(
+        "Custom:    {} defined, {custom_registered} registered (user file: {}{})",
+        options.custom_tools.len(),
+        tools_file.display(),
+        if tools_file.exists() {
+            ""
+        } else {
+            ", not found"
+        }
+    ));
     ui.say(&format!("Files:     {}", files.describe_roots()));
     ui.say(&format!("Profiles:  {}", repo.path().display()));
     if !has_token || settings.org.is_none() {
@@ -877,6 +963,154 @@ mod tests {
             &Credentials::oauth(ApiToken::new("serve-test-token"))
         );
         assert_eq!(setup.config.org, Some(OrgId::Yandex360("12345".into())));
+    }
+
+    const TOOLS_TOML: &str = r#"
+[[tools]]
+name = "team_pages"
+description = "Pages of the team section"
+operation = "list_page_descendants"
+jq = ".results[] | {slug, title}"
+
+[tools.args]
+slug = "team/project"
+
+[[tools]]
+name = "comment_on_home"
+description = "Comment on the home page"
+operation = "create_comment"
+args = { idx = 42 }
+"#;
+
+    #[test]
+    fn dynamic_toolsets_from_flag() {
+        assert!(!options(&[], &ProfileSettings::default()).dynamic_toolsets);
+        let opts = options(
+            &["--dynamic-toolsets", "--toolsets", "grids"],
+            &ProfileSettings::default(),
+        );
+        assert!(opts.dynamic_toolsets);
+        assert_eq!(opts.toolsets, Some(vec!["grids".to_owned()]));
+
+        // HTTP без сессий: включённые наборы негде хранить.
+        let err = try_parse(&["--http", "--dynamic-toolsets"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
+
+        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
+        let text = status_text(&["--profile", "ci"], &repo, &store);
+        assert!(text.contains("Dynamic:   off"), "{text}");
+        let text = status_text(&["--profile", "ci", "--dynamic-toolsets"], &repo, &store);
+        assert!(
+            text.contains("Dynamic:   on (from command-line flags)"),
+            "{text}"
+        );
+        assert!(text.contains("Toolsets:  none"), "{text}");
+        assert!(
+            text.contains("(the agent enables them with enable_toolset)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn status_counts_custom_tools() {
+        let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
+        let text = status_text(&["--profile", "ci"], &repo, &store);
+        assert!(
+            text.contains("Custom:    0 defined, 0 registered (user file: "),
+            "{text}"
+        );
+        assert!(text.contains("tools.toml, not found)"), "{text}");
+
+        std::fs::write(dir.path().join("tools.toml"), TOOLS_TOML).unwrap();
+        let text = status_text(&["--profile", "ci"], &repo, &store);
+        // Инструмент записи определён, но без --allow-write не зарегистрирован.
+        assert!(
+            text.contains("Custom:    2 defined, 1 registered"),
+            "{text}"
+        );
+        let text = status_text(&["--profile", "ci", "--allow-write"], &repo, &store);
+        assert!(
+            text.contains("Custom:    2 defined, 2 registered"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn http_reads_only_explicit_tools_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("team.toml");
+        std::fs::write(&file, TOOLS_TOML).unwrap();
+        let setup = HttpSetup::load(&parse(&["--http"])).unwrap();
+        assert!(setup.options.custom_tools.is_empty());
+        assert!(!setup.options.dynamic_toolsets);
+        let file_arg = file.to_str().unwrap();
+        let setup = HttpSetup::load(&parse(&["--http", "--tools-file", file_arg])).unwrap();
+        let names: Vec<&str> = setup
+            .options
+            .custom_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, ["team_pages", "comment_on_home"]);
+        let (server, _) = setup.server().unwrap();
+        assert!(server.registry().get("team_pages").is_some());
+        assert!(server.registry().get("comment_on_home").is_none());
+
+        let bad = dir.path().join("bad.toml");
+        std::fs::write(&bad, "[[tools]]\nname = \"x\"\n").unwrap();
+        let err = HttpSetup::load(&parse(&["--http", "--tools-file", bad.to_str().unwrap()]))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("bad.toml"), "{err}");
+    }
+
+    /// Свой инструмент из `tools.toml` рядом с профилями появляется у агента и вызывает
+    /// операцию со своими аргументами и фильтром.
+    #[tokio::test]
+    async fn serves_custom_tools_from_config_dir() {
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/pages/descendants"))
+            .and(wiremock::matchers::query_param("slug", "team/project"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{"id": 1, "slug": "team/project/a", "title": "A"}]
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+
+        let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
+        std::fs::write(dir.path().join("tools.toml"), TOOLS_TOML).unwrap();
+        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo).unwrap();
+        setup.config.base_url = api.uri().parse().unwrap();
+        // В тестах текущий бинарник — тестовый, подкоманды `jq-worker` у него нет.
+        setup.options.jq = wiki_mcp_core::JqRunner::in_process();
+        let server = setup.server().unwrap();
+
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let handle = tokio::spawn(async move {
+            let running = server.serve(server_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.unwrap();
+        let tools = client.list_all_tools().await.unwrap();
+        assert!(tools.iter().any(|t| t.name == "team_pages"));
+        assert!(!tools.iter().any(|t| t.name == "comment_on_home"));
+
+        let result = client
+            .call_tool(CallToolRequestParams::new("team_pages"))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert_eq!(text, r#"{"slug":"team/project/a","title":"A"}"#);
+
+        client.cancel().await.unwrap();
+        handle.await.unwrap();
     }
 
     /// Сервер из профиля целиком: initialize, tools/list и вызов через in-memory транспорт,

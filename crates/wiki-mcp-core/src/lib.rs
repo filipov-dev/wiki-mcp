@@ -13,7 +13,11 @@
 //! - [`redact`] — вырезание значений, похожих на учётные данные, из ответов и ошибок;
 //! - [`files`] — политика доступа к локальным файлам (загрузка и скачивание);
 //! - [`error`] — ошибки вызова с текстом для агента;
-//! - [`toolsets`] — наборы инструментов (`--toolsets`) и наборы по умолчанию.
+//! - [`jq`] — фильтр ответа в стиле jq (аргумент `jq`);
+//! - [`custom_tools`] — пользовательские инструменты из `tools.toml`;
+//! - [`toolsets`] — наборы инструментов (`--toolsets`) и наборы по умолчанию;
+//! - [`dynamic_toolsets`] — `list_toolsets`, `enable_toolset`, `disable_toolset` (режим
+//!   `--dynamic-toolsets`).
 //!
 //! Транспорт (stdio, позже HTTP) подключается в бинарнике `wiki-mcp`. Ядро о транспорте знает
 //! две вещи, обе в настройках: работает ли сервер на машине агента
@@ -22,8 +26,11 @@
 pub mod api_request;
 pub mod api_search;
 pub mod composite;
+pub mod custom_tools;
+pub mod dynamic_toolsets;
 pub mod error;
 pub mod files;
+pub mod jq;
 pub mod redact;
 pub mod registry;
 pub mod request;
@@ -37,8 +44,11 @@ pub mod wait;
 pub use api_request::API_REQUEST_TOOL;
 pub use api_search::API_SEARCH_TOOL;
 pub use composite::{Composite, UPLOAD_ATTACHMENT_TOOL, WAIT_FOR_OPERATION_TOOL};
+pub use custom_tools::{CustomTool, CustomToolDef, CustomToolsFile};
+pub use dynamic_toolsets::{DISABLE_TOOLSET_TOOL, ENABLE_TOOLSET_TOOL, LIST_TOOLSETS_TOOL};
 pub use error::ToolError;
 pub use files::{FilePolicy, FilePolicyError, LOCAL_FILES_DISABLED};
+pub use jq::JqRunner;
 pub use registry::{RegisteredTool, ToolKind, ToolRegistry, access_name};
 pub use server::{RequestAuth, RequestCredentialsFn, SERVER_NAME, TokenSource, WikiServer};
 pub use toolsets::{
@@ -55,8 +65,20 @@ pub struct ServerOptions {
     /// Максимальный разрешённый уровень доступа. Инструменты выше него не регистрируются.
     pub max_access: AccessLevel,
     /// Включённые наборы инструментов (slug, уже проверенные [`normalize_toolsets`]).
-    /// `None` или пустой список — наборы по умолчанию ([`default_toolsets`]).
+    /// `None` или пустой список — наборы по умолчанию ([`default_toolsets`]). При
+    /// `dynamic_toolsets` — наборы, включённые при запуске (`None` — ни одного).
     pub toolsets: Option<Vec<String>>,
+    /// Динамические наборы: при запуске регистрируются только `api_search`, `api_request`,
+    /// инструменты управления наборами и пользовательские инструменты, остальные агент
+    /// включает `enable_toolset` (см. [`dynamic_toolsets`]). Уровень доступа действует как
+    /// обычно.
+    pub dynamic_toolsets: bool,
+    /// Как выполняются фильтры `jq` (см. [`jq`]). По умолчанию — в потоке этого процесса;
+    /// `serve` выполняет их в отдельном процессе.
+    pub jq: JqRunner,
+    /// Пользовательские инструменты (см. [`custom_tools`]). Регистрируются те, чей уровень
+    /// доступа не выше `max_access`; наборы инструментов их не ограничивают.
+    pub custom_tools: Vec<CustomTool>,
     /// Сервер работает на машине агента (stdio).
     ///
     /// `false` — сервер удалённый (HTTP-режим): файлы машины сервера не имеют отношения
@@ -74,6 +96,9 @@ impl Default for ServerOptions {
         Self {
             max_access: AccessLevel::Read,
             toolsets: None,
+            dynamic_toolsets: false,
+            jq: JqRunner::default(),
+            custom_tools: Vec::new(),
             local_machine: true,
             profile: None,
         }
