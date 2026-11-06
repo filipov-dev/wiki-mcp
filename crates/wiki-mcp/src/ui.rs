@@ -19,18 +19,12 @@ pub trait Ui {
     /// Обычный (видимый) ввод строки, например ID организации.
     fn ask(&mut self, prompt: &str) -> io::Result<String>;
     /// Вопрос «да/нет»; пустой ответ — `default`. EOF на stdin считается отказом.
-    // Нужно подкоманде `connect`, которая появится позже.
-    #[allow(dead_code)]
     fn confirm(&mut self, question: &str, default: bool) -> io::Result<bool>;
     /// Открывает ссылку в браузере по умолчанию, не дожидаясь его.
-    // Нужно подкоманде `connect`, которая появится позже.
-    #[allow(dead_code)]
     fn open_url(&mut self, url: &str) -> io::Result<()>;
 }
 
 /// Разбирает ответ на вопрос «да/нет». `None` — ответ не распознан.
-// Нужно подкоманде `connect`, которая появится позже.
-#[allow(dead_code)]
 pub fn parse_yes_no(answer: &str, default: bool) -> Option<bool> {
     match answer.trim().to_ascii_lowercase().as_str() {
         "" => Some(default),

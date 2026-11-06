@@ -170,6 +170,11 @@ impl ProfileRepo {
         self.save(&document)
     }
 
+    /// Все профили файла в порядке имён.
+    pub fn list(&self) -> anyhow::Result<BTreeMap<String, ProfileSettings>> {
+        Ok(self.load()?.profiles)
+    }
+
     /// Удаляет профиль. Возвращает `true`, если профиль был.
     pub fn remove(&self, name: &str) -> anyhow::Result<bool> {
         let mut document = self.load()?;

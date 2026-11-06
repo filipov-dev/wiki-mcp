@@ -111,7 +111,8 @@ fn token_hint(settings: &ProfileSettings, token_type: TokenType) -> String {
         (TokenType::OAuth, None) => format!(
             "Get an OAuth token from your own Yandex OAuth application with Wiki access \
              (wiki:read, plus wiki:write if the agent will change data): \
-             {AUTHORIZE_URL}?response_type=token&client_id=<ClientID>"
+             {AUTHORIZE_URL}?response_type=token&client_id=<ClientID> \
+             (`wiki-mcp connect` helps to create the application)"
         ),
     }
 }
