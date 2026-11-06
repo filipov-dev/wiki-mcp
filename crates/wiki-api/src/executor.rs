@@ -12,8 +12,8 @@
 //!   запроса через [`ApiClient::with_credentials`] (HTTP-режим: токен из запроса агента);
 //! - редиректы выполняются только в пределах того же origin;
 //! - размер тела ответа ограничен `max_response_bytes`, ошибки — [`ERROR_BODY_LIMIT`];
-//! - сырое тело из локального файла ([`RequestBody::File`]) не больше
-//!   [`MAX_FILE_BODY_BYTES`];
+//! - сырое тело из локального файла или его диапазона ([`RequestBody::File`],
+//!   [`RequestBody::FilePart`]) не больше [`MAX_FILE_BODY_BYTES`];
 //! - при 429 (и 503 для идемпотентных методов) запрос повторяется с учётом `Retry-After`.
 //!
 //! Разбивка выдачи Wiki API — в теле ответа (`next_cursor`, `prev_cursor`); параметры
@@ -26,7 +26,7 @@ use std::time::Duration;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode, redirect};
 use serde_json::{Map, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::token::ApiToken;
 
@@ -258,6 +258,19 @@ pub enum RequestBody {
     /// Размер — от 1 до [`MAX_FILE_BODY_BYTES`] байт, иначе [`ApiError::FileBodySize`].
     /// Файл читается один раз до отправки; повторы отправляют то же содержимое.
     File(PathBuf),
+    /// Сырое тело из диапазона байт локального файла: `len` байт с позиции `offset`
+    /// (часть большого файла в сессии загрузки).
+    ///
+    /// Путь — как у [`RequestBody::File`]: проверенный ядром, абсолютный и канонический,
+    /// после открытия сверяется ([`ApiError::LocalFileChanged`]). `len` — от 1 до
+    /// [`MAX_FILE_BODY_BYTES`] байт, иначе [`ApiError::FileBodySize`]; если файл короче
+    /// `offset + len`, запрос не отправляется ([`ApiError::InvalidRequest`]). В память
+    /// читается только сам диапазон.
+    FilePart {
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+    },
 }
 
 /// Запрос к API. `path` — относительный путь `/v1/...` с уже подставленными параметрами
@@ -908,7 +921,10 @@ async fn prepare_body(body: &RequestBody) -> Result<PreparedBody, ApiError> {
     Ok(match body {
         RequestBody::Empty => PreparedBody::Empty,
         RequestBody::Json(value) => PreparedBody::Json(normalize_json_body(value.clone())),
-        RequestBody::File(path) => PreparedBody::Bytes(read_file_body(path).await?),
+        RequestBody::File(path) => PreparedBody::Bytes(read_file_body(path, None).await?),
+        RequestBody::FilePart { path, offset, len } => {
+            PreparedBody::Bytes(read_file_body(path, Some((*offset, *len))).await?)
+        }
     })
 }
 
@@ -926,39 +942,68 @@ fn attach_body(builder: reqwest::RequestBuilder, body: &PreparedBody) -> reqwest
 }
 
 /// Читает локальный файл для сырого тела: путь абсолютный и проверенный
-/// [`open_verified`], размер от 1 до [`MAX_FILE_BODY_BYTES`].
-async fn read_file_body(path: &Path) -> Result<Vec<u8>, ApiError> {
+/// [`open_verified`]. Без `range` — файл целиком, с `range` (`offset`, `len`) — только
+/// диапазон. Размер тела — от 1 до [`MAX_FILE_BODY_BYTES`].
+async fn read_file_body(path: &Path, range: Option<(u64, u64)>) -> Result<Vec<u8>, ApiError> {
     if !path.is_absolute() {
         return Err(ApiError::InvalidRequest(format!(
             "путь к файлу тела запроса должен быть абсолютным: `{}`",
             path.display()
         )));
     }
-    let file = open_verified(path).await?;
+    let mut file = open_verified(path).await?;
     let size_error = |size: u64| ApiError::FileBodySize {
         path: path.display().to_string(),
         size,
         max: MAX_FILE_BODY_BYTES,
     };
-    let len = file
+    let file_len = file
         .metadata()
         .await
         .map_err(|e| io_error("не удалось прочитать файл", path, &e))?
         .len();
+    let len = match range {
+        None => file_len,
+        Some((offset, len)) => {
+            if len == 0 || len > MAX_FILE_BODY_BYTES {
+                return Err(size_error(len));
+            }
+            if offset.checked_add(len).is_none_or(|end| end > file_len) {
+                return Err(ApiError::InvalidRequest(format!(
+                    "файл `{}` короче диапазона {offset}+{len}: в нём {file_len} байт",
+                    path.display()
+                )));
+            }
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|e| io_error("не удалось прочитать файл", path, &e))?;
+            len
+        }
+    };
     if len == 0 || len > MAX_FILE_BODY_BYTES {
         return Err(size_error(len));
     }
-    // Файл мог вырасти после проверки размера: читаем не больше лимита плюс один байт.
+    // Файл мог измениться после проверки размера: читаем не больше нужного плюс один байт
+    // (целиком) или ровно диапазон.
+    let limit = if range.is_some() {
+        len
+    } else {
+        MAX_FILE_BODY_BYTES + 1
+    };
     let mut bytes = Vec::with_capacity(len as usize);
-    file.take(MAX_FILE_BODY_BYTES + 1)
+    file.take(limit)
         .read_to_end(&mut bytes)
         .await
         .map_err(|e| io_error("не удалось прочитать файл", path, &e))?;
     let read = bytes.len() as u64;
-    if read == 0 || read > MAX_FILE_BODY_BYTES {
-        return Err(size_error(read));
+    match range {
+        Some(_) if read != len => Err(ApiError::InvalidRequest(format!(
+            "файл `{}` укоротился во время чтения: прочитано {read} байт из {len}",
+            path.display()
+        ))),
+        None if read == 0 || read > MAX_FILE_BODY_BYTES => Err(size_error(read)),
+        _ => Ok(bytes),
     }
-    Ok(bytes)
 }
 
 /// Открывает локальный файл для отправки и проверяет, что открыт именно файл по этому пути.
@@ -1270,7 +1315,10 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.txt"), &link).unwrap();
         let err = open_verified(&link).await.unwrap_err();
         assert!(matches!(err, ApiError::LocalFileChanged(_)), "{err:?}");
-        let err = read_file_body(&link).await.unwrap_err();
+        let err = read_file_body(&link, None).await.unwrap_err();
+        assert!(matches!(err, ApiError::LocalFileChanged(_)), "{err:?}");
+        // Диапазон файла проходит ту же проверку.
+        let err = read_file_body(&link, Some((0, 1))).await.unwrap_err();
         assert!(matches!(err, ApiError::LocalFileChanged(_)), "{err:?}");
 
         // Каталог в пути — ссылка наружу: и чтение, и запись отклоняются.

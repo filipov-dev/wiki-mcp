@@ -83,7 +83,9 @@ impl Redactions {
         self.credential_fields.is_empty() && self.secret_values == 0
     }
 
-    fn merge(&mut self, other: Redactions) {
+    /// Добавляет то, что скрыто в другом ответе (составные инструменты делают несколько
+    /// запросов, а пометка нужна одна).
+    pub fn merge(&mut self, other: Redactions) {
         self.credential_fields.extend(other.credential_fields);
         self.secret_values += other.secret_values;
     }

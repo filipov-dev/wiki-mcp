@@ -19,13 +19,21 @@
 //! - английский перевод русской основы по словарю [`RU_EN`]: «таблица» → `grid` находит пути
 //!   `/v1/grids…` и имена инструментов;
 //! - для английских слов — единственное число (`attachments` → `attachment`).
+//!
+//! Составные инструменты ([`Composite`]) ищутся теми же словами по имени, названию,
+//! описанию и русским ключевым словам и выводятся отдельным списком `composite_tools`: они
+//! делают несколько вызовов за один, и агенту стоит увидеть их раньше отдельных шагов.
+//! Чтобы общие слова («страница», «файл») не тянули их в каждую выдачу, составной
+//! инструмент показывается, только если с началом слов его полей совпали все слова запроса
+//! или хотя бы два; слова короче трёх букв (предлоги) не учитываются.
 
 use std::sync::Arc;
 
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
-use wiki_api::spec::{OperationDef, find, operations};
+use wiki_api::spec::{AccessLevel, OperationDef, find, operations};
 
+use crate::composite::Composite;
 use crate::error::ToolError;
 use crate::registry::{ToolRegistry, access_flag, access_name, uses_local_files};
 use crate::toolsets::available_toolsets;
@@ -41,6 +49,9 @@ const ARGUMENTS: &[&str] = &["query", "tool_name", "toolset", "limit"];
 
 /// Бонус за точное совпадение всего запроса с именем инструмента или `operationId`.
 const EXACT_BONUS: u32 = 100;
+
+/// Минимальная длина слова запроса при поиске составных инструментов.
+const MIN_COMPOSITE_WORD_CHARS: usize = 3;
 
 /// Минимальная длина русской основы: короче — слово ищется как есть («файл», «прав»).
 const MIN_STEM_CHARS: usize = 4;
@@ -147,7 +158,9 @@ pub fn api_search_tool() -> Tool {
         not enabled on this server. Each result shows the tool name, HTTP method and path, \
         access level, toolset, required arguments, the API reference page when there is one, \
         whether the tool is registered here and, if not, which server flag enables it. Pass \
-        `tool_name` to get the full input schema of one operation.\n\n\
+        `tool_name` to get the full input schema of one operation. Matching composite tools, \
+        which run several operations in one call (uploading a file as an attachment, waiting \
+        for a background operation), are listed separately in `composite_tools`.\n\n\
         If the tool is registered, call it directly. If only its toolset is disabled, call the \
         same method and path with `api_request`, or ask the user to add the toolset. If it needs \
         a higher access level, ask the user to restart the server with the named flag.\n\n\
@@ -195,6 +208,10 @@ pub fn search(args: &JsonObject, registry: &ToolRegistry) -> Result<String, Tool
         ));
     }
 
+    let composites: Vec<Value> = rank_composites(query, toolset)
+        .into_iter()
+        .map(|composite| composite_entry(composite, registry, false))
+        .collect();
     let hits = rank(query, toolset);
     let total = hits.len();
     let results: Vec<Value> = hits
@@ -206,6 +223,13 @@ pub fn search(args: &JsonObject, registry: &ToolRegistry) -> Result<String, Tool
     out.insert("total_matches".into(), json!(total));
     out.insert("returned".into(), json!(results.len()));
     out.insert("results".into(), Value::Array(results));
+    if !composites.is_empty() {
+        out.insert("composite_tools".into(), Value::Array(composites));
+        out.insert(
+            "composite_note".into(),
+            json!("`composite_tools` run several of the operations above in one call (see `calls`); prefer them when they fit the task."),
+        );
+    }
     if total > limit {
         out.insert(
             "note".into(),
@@ -329,9 +353,9 @@ fn russian_stem(word: &str) -> String {
     word.to_owned()
 }
 
-/// Сколько слов совпало и сумма весов лучших полей.
+/// Сколько слов совпало и сумма весов лучших полей операции.
 fn score(op: &OperationDef, tokens: &[Vec<String>]) -> (usize, u32) {
-    let fields: [(u32, String); 6] = [
+    let fields = [
         (6, op.tool_name.to_lowercase()),
         (
             4,
@@ -350,15 +374,68 @@ fn score(op: &OperationDef, tokens: &[Vec<String>]) -> (usize, u32) {
             )),
         ),
     ];
+    score_fields(&fields, tokens, false)
+}
+
+/// Составные инструменты, которые подходят под запрос (см. описание модуля), лучшие первыми.
+/// Без запроса — все составные инструменты набора `toolset`.
+fn rank_composites(query: &str, toolset: Option<&str>) -> Vec<Composite> {
+    // Предлоги и союзы («к», «на», `to`) совпадают с началом слишком многих слов.
+    let all = tokenize(query);
+    let listing = all.is_empty();
+    let tokens: Vec<Vec<String>> = all
+        .into_iter()
+        .filter(|variants| variants[0].chars().count() >= MIN_COMPOSITE_WORD_CHARS)
+        .collect();
+    if !listing && tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(Composite, usize, u32)> = Composite::ALL
+        .into_iter()
+        .filter(|composite| toolset.is_none_or(|slug| composite.toolset() == slug))
+        .filter_map(|composite| {
+            if listing {
+                return Some((composite, 0, 0));
+            }
+            let fields = [
+                (6, composite.name().to_owned()),
+                (3, composite.toolset().to_owned()),
+                (2, normalize(composite.summary())),
+                (2, normalize(composite.search_keywords())),
+                (1, normalize(&composite.description())),
+            ];
+            let (matched, score) = score_fields(&fields, &tokens, true);
+            (matched == tokens.len() || matched >= 2).then_some((composite, matched, score))
+        })
+        .collect();
+    hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    hits.into_iter()
+        .map(|(composite, _, _)| composite)
+        .collect()
+}
+
+/// Сколько слов совпало и сумма весов лучших полей. С `word_starts_only` считаются только
+/// совпадения с начала слова: у составных инструментов длинные английские описания, и
+/// совпадение внутри слова (`row` в `growing`) там случайно.
+fn score_fields(
+    fields: &[(u32, String)],
+    tokens: &[Vec<String>],
+    word_starts_only: bool,
+) -> (usize, u32) {
     let mut matched = 0;
     let mut total = 0;
     for variants in tokens {
         let best = variants
             .iter()
             .flat_map(|needle| {
-                fields
-                    .iter()
-                    .map(move |(weight, text)| field_score(text, needle, *weight))
+                fields.iter().map(move |(weight, text)| {
+                    let score = field_score(text, needle, *weight);
+                    if word_starts_only && score < weight * 2 {
+                        0
+                    } else {
+                        score
+                    }
+                })
             })
             .max()
             .unwrap_or(0);
@@ -407,12 +484,46 @@ fn summary_entry(op: &'static OperationDef, registry: &ToolRegistry) -> Value {
     if let Some(url) = op.docs_url {
         entry.insert("reference".into(), json!(url));
     }
-    insert_availability(&mut entry, op, registry);
+    insert_availability(&mut entry, Availability::of_operation(op), registry);
+    Value::Object(entry)
+}
+
+/// Запись составного инструмента; `full` — с описанием и схемой аргументов.
+fn composite_entry(composite: Composite, registry: &ToolRegistry, full: bool) -> Value {
+    let schema = Value::Object(composite.input_schema());
+    let required: Vec<Value> = schema["required"].as_array().cloned().unwrap_or_default();
+    let mut entry = Map::new();
+    entry.insert("tool_name".into(), json!(composite.name()));
+    entry.insert("composite".into(), json!(true));
+    entry.insert("summary".into(), json!(composite.summary()));
+    if full {
+        entry.insert("description".into(), json!(composite.description()));
+    }
+    entry.insert("access".into(), json!(access_name(composite.access())));
+    entry.insert("toolset".into(), json!(composite.toolset()));
+    entry.insert("required_params".into(), Value::Array(required));
+    entry.insert("calls".into(), json!(composite.steps()));
+    insert_availability(
+        &mut entry,
+        Availability {
+            name: composite.name(),
+            access: composite.access(),
+            toolset: composite.toolset(),
+            local_files: composite.uses_local_files(),
+        },
+        registry,
+    );
+    if full {
+        entry.insert("input_schema".into(), schema);
+    }
     Value::Object(entry)
 }
 
 /// Полное описание одной операции со схемой аргументов.
 fn describe(name: &str, registry: &ToolRegistry) -> Result<String, ToolError> {
+    if let Some(composite) = Composite::find(name) {
+        return Ok(composite_entry(composite, registry, true).to_string());
+    }
     let Some(op) = find(name) else {
         let similar: Vec<&str> = rank(name, None)
             .into_iter()
@@ -443,19 +554,38 @@ fn describe(name: &str, registry: &ToolRegistry) -> Result<String, ToolError> {
     if let Some(url) = op.docs_url {
         entry.insert("reference".into(), json!(url));
     }
-    insert_availability(&mut entry, op, registry);
+    insert_availability(&mut entry, Availability::of_operation(op), registry);
     entry.insert("input_schema".into(), schema);
     Ok(Value::Object(entry).to_string())
 }
 
+/// Что нужно, чтобы инструмент был зарегистрирован.
+struct Availability {
+    name: &'static str,
+    access: AccessLevel,
+    toolset: &'static str,
+    local_files: bool,
+}
+
+impl Availability {
+    fn of_operation(op: &'static OperationDef) -> Self {
+        Self {
+            name: op.tool_name,
+            access: op.access,
+            toolset: op.toolset,
+            local_files: uses_local_files(op),
+        }
+    }
+}
+
 /// `registered`, а для незарегистрированных — флаги (`enable_with`) и что делать (`note`).
-fn insert_availability(entry: &mut Map<String, Value>, op: &OperationDef, registry: &ToolRegistry) {
-    let registered = registry.get(op.tool_name).is_some();
+fn insert_availability(entry: &mut Map<String, Value>, op: Availability, registry: &ToolRegistry) {
+    let registered = registry.get(op.name).is_some();
     entry.insert("registered".into(), json!(registered));
     if registered {
         return;
     }
-    if !registry.local_files() && uses_local_files(op) {
+    if !registry.local_files() && op.local_files {
         entry.insert(
             "note".into(),
             json!("Not available on this server: it reads or writes a local file, and this server runs on another machine (HTTP mode). Ask the user to upload or download the file in Wiki, or to use a local (stdio) `wiki-mcp serve`."),
@@ -693,6 +823,101 @@ mod tests {
         assert_eq!(ranked("поиск")[0], "search");
         assert_eq!(ranked("подстраницы")[0], "list_page_descendants");
         assert!(rank("zzzqqq", None).is_empty());
+    }
+
+    fn composite_names(result: &Value) -> Vec<&str> {
+        result
+            .get("composite_tools")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .map(|r| r["tool_name"].as_str().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn composite_tools_are_found() {
+        let read = registry(AccessLevel::Read, None);
+        for query in [
+            "загрузить файл",
+            "прикрепить файл к странице",
+            "upload file",
+            "upload attachment",
+        ] {
+            let result = run(json!({ "query": query }), &read).unwrap();
+            assert_eq!(
+                composite_names(&result).first(),
+                Some(&"upload_attachment"),
+                "{query}: {result}"
+            );
+        }
+        let result = run(json!({"query": "upload attachment"}), &read).unwrap();
+        let upload = &result["composite_tools"][0];
+        assert_eq!(upload["composite"], true);
+        assert_eq!(upload["access"], "write");
+        assert_eq!(upload["toolset"], "attachments");
+        assert_eq!(upload["registered"], false);
+        assert_eq!(upload["enable_with"], "--allow-write");
+        assert_eq!(upload["required_params"], json!(["idx", "file"]));
+        assert!(
+            upload["calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("upload_file_part"))
+        );
+        // Операции шагов остаются в обычной выдаче.
+        assert!(names(&result).contains(&"upload_file_part"), "{result}");
+
+        for query in [
+            "дождаться копирования страницы",
+            "статус операции",
+            "wait operation",
+            "wait_for_operation",
+        ] {
+            let result = run(json!({ "query": query }), &read).unwrap();
+            assert_eq!(
+                composite_names(&result).first(),
+                Some(&"wait_for_operation"),
+                "{query}: {result}"
+            );
+            assert_eq!(result["composite_tools"][0]["registered"], true);
+        }
+
+        // Посторонние запросы составные инструменты не показывают.
+        for query in ["строки таблицы", "comment", "доступ к странице", "к", "to"]
+        {
+            let result = run(json!({ "query": query }), &read).unwrap();
+            assert!(composite_names(&result).is_empty(), "{query}: {result}");
+        }
+        // Набор без запроса — все его составные инструменты.
+        let result = run(json!({"toolset": "attachments"}), &read).unwrap();
+        assert_eq!(composite_names(&result), ["upload_attachment"]);
+
+        let result = run(json!({"tool_name": "upload_attachment"}), &read).unwrap();
+        assert_eq!(result["tool_name"], "upload_attachment");
+        assert_eq!(result["input_schema"]["required"], json!(["idx", "file"]));
+        assert!(
+            result["description"]
+                .as_str()
+                .unwrap()
+                .contains("create_upload_session")
+        );
+
+        // В HTTP-режиме загрузки файла нет: так и сказано.
+        let remote = ToolRegistry::new(&ServerOptions {
+            max_access: AccessLevel::Write,
+            local_machine: false,
+            ..ServerOptions::default()
+        })
+        .unwrap();
+        let result = run(json!({"tool_name": "upload_attachment"}), &remote).unwrap();
+        assert_eq!(result["registered"], false);
+        assert!(
+            result["note"].as_str().unwrap().contains("HTTP mode"),
+            "{result}"
+        );
     }
 
     #[test]

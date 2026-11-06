@@ -340,6 +340,57 @@ async fn file_body_of_max_size_is_accepted() {
 }
 
 #[tokio::test]
+async fn file_part_body_sends_only_the_range() {
+    let server = MockServer::start().await;
+    let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    Mock::given(method("PUT"))
+        .and(path(format!("/v1/upload_sessions/{SESSION}/upload_part")))
+        .and(header("content-type", "application/octet-stream"))
+        .and(body_bytes(payload[40_000..70_000].to_vec()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let file = base.join("whole.bin");
+    std::fs::write(&file, &payload).unwrap();
+    let client = client(&server);
+
+    let mut request = upload_part(file.clone());
+    request.body = RequestBody::FilePart {
+        path: file.clone(),
+        offset: 40_000,
+        len: 30_000,
+    };
+    client.execute(request).await.unwrap();
+
+    // Диапазон за концом файла, пустой и слишком большой диапазон не отправляются.
+    for (offset, len) in [
+        (90_000, 20_000),
+        (0, 0),
+        (0, MAX_FILE_BODY_BYTES + 1),
+        (u64::MAX, 1),
+    ] {
+        let mut request = upload_part(file.clone());
+        request.body = RequestBody::FilePart {
+            path: file.clone(),
+            offset,
+            len,
+        };
+        let err = client.execute(request).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::InvalidRequest(_) | ApiError::FileBodySize { .. }
+            ),
+            "{offset}+{len}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn wiki_errors_are_parsed() {
     let server = MockServer::start().await;
     Mock::given(path("/v1/pages/404"))

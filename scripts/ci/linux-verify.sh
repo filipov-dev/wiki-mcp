@@ -15,7 +15,8 @@ shellcheck --version | sed -n 2p
 # -S warning: замечания уровня info различаются между версиями shellcheck.
 # Скрипты для Alpine и Debian slim и install.sh (его исполняет пользовательский
 # sh: dash, busybox) — POSIX sh, поэтому -s sh.
-shellcheck -S warning -s sh install.sh scripts/ci/musl-smoke.sh scripts/ci/install-test.sh
+shellcheck -S warning -s sh install.sh scripts/ci/musl-smoke.sh scripts/ci/install-test.sh \
+  scripts/ci/http-smoke.sh scripts/ci/http-serve-smoke.sh
 shellcheck -S warning scripts/ci/linux-verify.sh scripts/ci/macos-build.sh scripts/ci/install-fixture.sh \
   scripts/release/*.sh
 

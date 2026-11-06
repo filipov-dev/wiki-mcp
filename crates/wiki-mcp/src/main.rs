@@ -23,7 +23,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the MCP server over stdio.
+    /// Run the MCP server over stdio, or over HTTP with --http.
     Serve(cli::serve::ServeArgs),
     /// Manage stored tokens and Wiki organizations of profiles.
     #[command(subcommand)]
