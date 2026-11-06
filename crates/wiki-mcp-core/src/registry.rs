@@ -12,6 +12,9 @@
 //! добавляется обязательный аргумент `save_to` (куда сохранить файл). Описание —
 //! [`OperationDef::tool_description`], пояснения про файлы и уровень доступа.
 //!
+//! Составные инструменты ([`crate::composite`]) регистрируются после операций по тем же
+//! правилам: уровень доступа, набор и локальные файлы.
+//!
 //! Встроенные инструменты [`crate::API_REQUEST_TOOL`] и [`crate::API_SEARCH_TOOL`] регистрируются всегда:
 //! первый сам проверяет уровень доступа каждого запроса, второй только читает таблицу операций.
 
@@ -25,6 +28,7 @@ use wiki_api::spec::{AccessLevel, HttpMethod, OperationDef, ParamType, operation
 use crate::ServerOptions;
 use crate::api_request::api_request_tool;
 use crate::api_search::api_search_tool;
+use crate::composite::Composite;
 use crate::request::{SAVE_TO_ARG, takes_save_to};
 use crate::toolsets::effective_toolsets;
 
@@ -33,6 +37,8 @@ use crate::toolsets::effective_toolsets;
 pub enum ToolKind {
     /// Сгенерированная операция Wiki API.
     Operation(&'static OperationDef),
+    /// Составной инструмент: несколько вызовов API ([`crate::composite`]).
+    Composite(Composite),
     /// Запрос к произвольному пути API ([`crate::API_REQUEST_TOOL`]).
     ApiRequest,
     /// Поиск по операциям API ([`crate::API_SEARCH_TOOL`]).
@@ -95,6 +101,15 @@ impl ToolRegistry {
                 })?;
             }
         }
+        for composite in Composite::ALL {
+            if registry.composite_enabled(composite) {
+                registry.push(RegisteredTool {
+                    tool: composite.tool(),
+                    kind: ToolKind::Composite(composite),
+                    access: composite.access(),
+                })?;
+            }
+        }
         registry.push(RegisteredTool {
             tool: api_request_tool(options.max_access, options.local_machine),
             kind: ToolKind::ApiRequest,
@@ -112,6 +127,12 @@ impl ToolRegistry {
         self.max_access.allows(op.access)
             && self.toolset_enabled(op.toolset)
             && (self.local_files || !uses_local_files(op))
+    }
+
+    fn composite_enabled(&self, composite: Composite) -> bool {
+        self.max_access.allows(composite.access())
+            && self.toolset_enabled(composite.toolset())
+            && (self.local_files || !composite.uses_local_files())
     }
 
     /// Включён ли набор `slug`.
@@ -145,7 +166,7 @@ impl ToolRegistry {
     }
 
     /// Зарегистрированные инструменты в порядке регистрации: операции по имени, затем
-    /// встроенные.
+    /// составные, затем встроенные.
     pub fn iter(&self) -> impl Iterator<Item = &RegisteredTool> {
         self.tools.iter()
     }
@@ -173,8 +194,18 @@ impl ToolRegistry {
         if self.get(name).is_some() {
             return None;
         }
-        let op = wiki_api::spec::find(name)?;
-        if !self.local_files && uses_local_files(op) {
+        let (access, toolset, local_files) = match Composite::find(name) {
+            Some(composite) => (
+                composite.access(),
+                composite.toolset(),
+                composite.uses_local_files(),
+            ),
+            None => {
+                let op = wiki_api::spec::find(name)?;
+                (op.access, op.toolset, uses_local_files(op))
+            }
+        };
+        if !self.local_files && local_files {
             return Some(format!(
                 "tool `{name}` is not available on this server: it reads or writes a local file, \
                  and this server runs on another machine (HTTP mode) and cannot access the \
@@ -182,20 +213,19 @@ impl ToolRegistry {
                  a local (stdio) `wiki-mcp serve`"
             ));
         }
-        if !self.max_access.allows(op.access) {
+        if !self.max_access.allows(access) {
             return Some(format!(
                 "tool `{name}` is disabled: it {} data in Wiki and the server runs with {} \
                  access. Ask the user to restart the server with {} if this change is intended",
-                access_verb(op.access),
+                access_verb(access),
                 access_name(self.max_access),
-                access_flag(op.access),
+                access_flag(access),
             ));
         }
-        if !self.toolset_enabled(op.toolset) {
+        if !self.toolset_enabled(toolset) {
             return Some(format!(
-                "tool `{name}` belongs to toolset `{}`, which is not enabled; ask the user to add \
-                 it to --toolsets (enabled: {})",
-                op.toolset,
+                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled; ask the user \
+                 to add it to --toolsets (enabled: {})",
                 self.toolsets.join(", ")
             ));
         }
@@ -340,6 +370,7 @@ mod tests {
     use wiki_api::spec::toolsets;
 
     use super::*;
+    use crate::composite::{UPLOAD_ATTACHMENT_TOOL, WAIT_FOR_OPERATION_TOOL};
     use crate::toolsets::default_toolsets;
     use crate::{API_REQUEST_TOOL, API_SEARCH_TOOL};
 
@@ -358,12 +389,17 @@ mod tests {
     /// Встроенные инструменты: `api_request` и `api_search`.
     const BUILTIN: usize = 2;
 
-    /// Операции уровня и наборов, доступные этому реестру, и встроенные инструменты.
+    /// Операции и составные инструменты уровня и наборов, доступные этому реестру
+    /// (локальному), и встроенные инструменты.
     fn expected(access: AccessLevel, toolsets: &[&str]) -> usize {
         operations()
             .iter()
             .filter(|op| access.allows(op.access) && toolsets.contains(&op.toolset))
             .count()
+            + Composite::ALL
+                .iter()
+                .filter(|c| access.allows(c.access()) && toolsets.contains(&c.toolset()))
+                .count()
             + BUILTIN
     }
 
@@ -501,6 +537,7 @@ mod tests {
         assert!(!chosen.is_empty());
         assert!(chosen.iter().all(|t| match t.kind {
             ToolKind::Operation(op) => op.toolset == "grids" || op.toolset == "extra",
+            ToolKind::Composite(c) => c.toolset() == "grids" || c.toolset() == "extra",
             ToolKind::ApiRequest | ToolKind::ApiSearch => true,
         }));
         // Встроенные инструменты не зависят от наборов.
@@ -534,6 +571,42 @@ mod tests {
             .unwrap();
         assert!(reason.contains("toolset `access`"), "{reason}");
         assert!(reason.contains("--toolsets"), "{reason}");
+    }
+
+    #[test]
+    fn composite_tools_follow_access_and_toolsets() {
+        let read = ToolRegistry::new(&options(AccessLevel::Read, None)).unwrap();
+        assert!(read.get(UPLOAD_ATTACHMENT_TOOL).is_none());
+        let reason = read.unavailable_reason(UPLOAD_ATTACHMENT_TOOL).unwrap();
+        assert!(reason.contains("--allow-write"), "{reason}");
+        let wait = read.get(WAIT_FOR_OPERATION_TOOL).unwrap();
+        assert_eq!(wait.access, AccessLevel::Read);
+        assert!(matches!(wait.kind, ToolKind::Composite(_)));
+        let a = wait.tool.annotations.as_ref().unwrap();
+        assert_eq!(a.read_only_hint, Some(true));
+
+        let write = ToolRegistry::new(&options(AccessLevel::Write, None)).unwrap();
+        let upload = write.get(UPLOAD_ATTACHMENT_TOOL).unwrap();
+        assert_eq!(upload.access, AccessLevel::Write);
+        let a = upload.tool.annotations.as_ref().unwrap();
+        assert_eq!(a.read_only_hint, Some(false));
+        assert_eq!(a.destructive_hint, Some(false));
+        assert_eq!(a.idempotent_hint, Some(false));
+
+        // Наборы: загрузка — во вложениях, ожидание — в страницах.
+        let grids = ToolRegistry::new(&options(AccessLevel::Write, Some(&["grids"]))).unwrap();
+        assert!(grids.get(UPLOAD_ATTACHMENT_TOOL).is_none());
+        assert!(grids.get(WAIT_FOR_OPERATION_TOOL).is_none());
+        let reason = grids.unavailable_reason(WAIT_FOR_OPERATION_TOOL).unwrap();
+        assert!(reason.contains("toolset `pages`"), "{reason}");
+        let reason = grids.unavailable_reason(UPLOAD_ATTACHMENT_TOOL).unwrap();
+        assert!(reason.contains("toolset `attachments`"), "{reason}");
+        let attachments =
+            ToolRegistry::new(&options(AccessLevel::Write, Some(&["attachments"]))).unwrap();
+        assert!(attachments.get(UPLOAD_ATTACHMENT_TOOL).is_some());
+        assert!(attachments.get(WAIT_FOR_OPERATION_TOOL).is_none());
+        let pages = ToolRegistry::new(&options(AccessLevel::Read, Some(&["pages"]))).unwrap();
+        assert!(pages.get(WAIT_FOR_OPERATION_TOOL).is_some());
     }
 
     #[test]
@@ -603,9 +676,14 @@ mod tests {
             let reason = remote.unavailable_reason(name).unwrap();
             assert!(reason.contains("HTTP mode"), "{reason}");
         }
+        // Загрузка файла — тоже работа с локальными файлами; ожидание операций остаётся.
+        assert!(remote.get(UPLOAD_ATTACHMENT_TOOL).is_none());
+        let reason = remote.unavailable_reason(UPLOAD_ATTACHMENT_TOOL).unwrap();
+        assert!(reason.contains("HTTP mode"), "{reason}");
+        assert!(remote.get(WAIT_FOR_OPERATION_TOOL).is_some());
         assert_eq!(
             remote.len(),
-            operations().len() - file_tools.len() + BUILTIN
+            operations().len() - file_tools.len() + 1 + BUILTIN
         );
         for tool in remote.iter() {
             let description = tool.tool.description.as_deref().unwrap_or_default();
@@ -621,6 +699,7 @@ mod tests {
 
         let local = ToolRegistry::new(&options(AccessLevel::Destructive, all())).unwrap();
         assert!(local.local_files());
+        assert!(local.get(UPLOAD_ATTACHMENT_TOOL).is_some());
         assert!(file_tools.iter().all(|name| local.get(name).is_some()));
     }
 }

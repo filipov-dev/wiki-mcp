@@ -5,6 +5,8 @@
 //! - [`registry`] — какие инструменты регистрируются при заданных [`ServerOptions`];
 //! - [`api_request`] и [`api_search`] — встроенные инструменты: запрос к любому пути API
 //!   в пределах уровня доступа и поиск по операциям;
+//! - [`composite`] — составные инструменты: загрузка файла вложением ([`upload`]) и
+//!   ожидание фоновой операции ([`wait`]);
 //! - [`routes`] — сопоставление метода и пути с операциями (уровень доступа `api_request`);
 //! - [`request`] — сборка запроса к API из аргументов инструмента;
 //! - [`response`] — представление ответа API в результате инструмента;
@@ -19,6 +21,7 @@
 
 pub mod api_request;
 pub mod api_search;
+pub mod composite;
 pub mod error;
 pub mod files;
 pub mod redact;
@@ -28,9 +31,12 @@ pub mod response;
 pub mod routes;
 pub mod server;
 pub mod toolsets;
+pub mod upload;
+pub mod wait;
 
 pub use api_request::API_REQUEST_TOOL;
 pub use api_search::API_SEARCH_TOOL;
+pub use composite::{Composite, UPLOAD_ATTACHMENT_TOOL, WAIT_FOR_OPERATION_TOOL};
 pub use error::ToolError;
 pub use files::{FilePolicy, FilePolicyError, LOCAL_FILES_DISABLED};
 pub use registry::{RegisteredTool, ToolKind, ToolRegistry, access_name};

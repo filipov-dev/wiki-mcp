@@ -366,9 +366,24 @@ async fn access_levels_change_the_tool_list() {
         Some(true)
     );
     let expected = wiki_api::spec::operations().len();
-    // Все операции (локальный сервер работает с файлами) и встроенные `api_request` и
-    // `api_search`.
-    assert_eq!(tools.len(), expected + 2);
+    // Все операции (локальный сервер работает с файлами), составные `upload_attachment`
+    // и `wait_for_operation` и встроенные `api_request` и `api_search`.
+    assert_eq!(tools.len(), expected + 2 + 2);
+    let upload = tools
+        .iter()
+        .find(|t| t.name == "upload_attachment")
+        .unwrap();
+    let annotations = upload.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(false));
+    assert_eq!(annotations.destructive_hint, Some(false));
+    let wait = tools
+        .iter()
+        .find(|t| t.name == "wait_for_operation")
+        .unwrap();
+    assert_eq!(
+        wait.annotations.as_ref().unwrap().read_only_hint,
+        Some(true)
+    );
     all.cancel().await.unwrap();
     server.await.unwrap();
 }

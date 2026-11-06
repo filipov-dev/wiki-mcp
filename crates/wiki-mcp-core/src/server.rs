@@ -20,15 +20,16 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
-use wiki_api::executor::{ApiClient, ApiRequest, Credentials, OrgId};
+use wiki_api::executor::{ApiClient, ApiRequest, ApiResponse, Credentials, OrgId};
 use wiki_api::spec::{AccessLevel, OperationDef};
 
 use crate::ServerOptions;
 use crate::api_request::prepare;
 use crate::api_search::search;
+use crate::composite::{UPLOAD_ATTACHMENT_TOOL, WAIT_FOR_OPERATION_TOOL};
 use crate::error::ToolError;
 use crate::files::FilePolicy;
-use crate::redact::{redact_api_error, redact_message, redact_response};
+use crate::redact::{Redactions, redact_api_error, redact_message, redact_response};
 use crate::registry::{ToolKind, ToolRegistry, access_name};
 use crate::request::build_request;
 use crate::response::{failure, response_text, success};
@@ -186,6 +187,10 @@ impl WikiServer {
         };
         let result = match tool.kind {
             ToolKind::Operation(op) => self.call_operation(&client, op, args).await,
+            ToolKind::Composite(composite) => {
+                tracing::debug!(tool = name, "составной инструмент");
+                composite.call(&client, &self.inner.files, &args).await
+            }
             ToolKind::ApiRequest => self.call_api_request(&client, args).await,
             ToolKind::ApiSearch => Err(ToolError::new("`api_search` is handled above")),
         };
@@ -263,24 +268,37 @@ impl WikiServer {
 /// Выполняет запрос и превращает ответ в текст для агента.
 ///
 /// Единая точка постобработки ответа для всех инструментов: вырезание учётных данных
-/// ([`redact_response`], в ошибках — [`redact_api_error`]), затем текст с пометкой о замене.
+/// ([`execute_redacted`]), затем текст с пометкой о замене.
 async fn execute(client: &ApiClient, request: ApiRequest) -> Result<String, ToolError> {
+    let (response, redactions) = execute_redacted(client, request).await?;
+    Ok(with_note(response_text(&response), &redactions))
+}
+
+/// Выполняет запрос и возвращает ответ с уже вырезанными учётными данными
+/// ([`redact_response`]) и то, что скрыто. Ошибка — текст для агента, тоже без учётных
+/// данных ([`redact_api_error`]) и с пометкой о замене.
+///
+/// Через неё идут все запросы к API: и одиночные инструменты, и шаги составных.
+pub(crate) async fn execute_redacted(
+    client: &ApiClient,
+    request: ApiRequest,
+) -> Result<(ApiResponse, Redactions), ToolError> {
     let mut response = client.execute(request).await.map_err(|err| {
         let (err, redactions) = redact_api_error(err);
-        let mut message = ToolError::from(err).message().to_owned();
-        if let Some(note) = redactions.note() {
-            message.push_str("\n\n");
-            message.push_str(&note);
-        }
-        ToolError::new(message)
+        let message = ToolError::from(err).message().to_owned();
+        ToolError::new(with_note(message, &redactions))
     })?;
     let redactions = redact_response(&mut response);
-    let mut text = response_text(&response);
+    Ok((response, redactions))
+}
+
+/// Текст с пометкой о вырезанных значениях, если что-то скрыто.
+pub(crate) fn with_note(mut text: String, redactions: &Redactions) -> String {
     if let Some(note) = redactions.note() {
         text.push_str("\n\n");
         text.push_str(&note);
     }
-    Ok(text)
+    text
 }
 
 impl ServerHandler for WikiServer {
@@ -366,14 +384,20 @@ pub fn server_instructions(
     };
     let files_line = if options.local_machine {
         format!(
-            "- Local files: file arguments (`file` of `upload_file_part`, `save_to` of the \
-             `download_attachment*` tools and of `api_request`) take a path (absolute, or \
-             relative to the server's working directory) inside the allowed directories: \
-             {roots}. Other paths and symbolic links leading outside are rejected; the user can \
-             allow more with --allow-path. Downloads never overwrite existing files. To attach \
-             a file to a page: `create_upload_session` (file name and size), `upload_file_part` \
-             for each part (the whole file as part 1 if it is at most 16 MiB, otherwise parts \
-             of 5-16 MiB), `finish_upload_session`, then `attach_uploaded_files`.\n",
+            "- Local files: file arguments (`file` of `{upload}` and `upload_file_part`, \
+             `save_to` of the `download_attachment*` tools and of `api_request`) take a path \
+             (absolute, or relative to the server's working directory) inside the allowed \
+             directories: {roots}. Other paths and symbolic links leading outside are rejected; \
+             the user can allow more with --allow-path. Downloads never overwrite existing \
+             files. To attach a local file to a page, call `{upload}` with the page `idx` and \
+             the file path: it creates the upload session, uploads the parts, finishes the \
+             session and attaches the file in one call, and aborts the session if a step \
+             fails. Use the manual steps only if `{upload}` cannot be used: \
+             `create_upload_session` (file name and size), `upload_file_part` for each part \
+             (the whole file as part 1 if it is at most 16 MiB, otherwise parts of 5-16 MiB), \
+             `finish_upload_session`, then `attach_uploaded_files`; abort a session you do not \
+             finish with `abort_upload_session`.\n",
+            upload = UPLOAD_ATTACHMENT_TOOL,
             roots = files.describe_roots(),
         )
     } else {
@@ -382,9 +406,23 @@ pub fn server_instructions(
          to attach or download files in Wiki.\n"
             .to_owned()
     };
+    // Составные инструменты называем, только если они зарегистрированы.
+    let composites: Vec<String> = registry
+        .iter()
+        .filter(|tool| matches!(tool.kind, ToolKind::Composite(_)))
+        .map(|tool| format!("`{}`", tool.tool.name))
+        .collect();
+    let composites = match composites.as_slice() {
+        [] => String::new(),
+        [one] => format!(", except the composite tool {one}, which runs several calls"),
+        many => format!(
+            ", except the composite tools {}, which run several calls",
+            many.join(" and ")
+        ),
+    };
     format!(
         "Yandex Wiki MCP server ({level} access). Every tool calls one Wiki Public API \
-         operation and returns its JSON response. Enabled toolsets: {toolsets}; tools of other \
+         operation and returns its JSON response{composites}. Enabled toolsets: {toolsets}; tools of other \
          toolsets (and above the access level) are not registered, and calling them explains \
          which flag enables them.\n\
          \n\
@@ -403,10 +441,17 @@ pub fn server_instructions(
          to get the next page call the same tool again with `cursor` set to it. The list \
          ends when `next_cursor` is missing or empty. Use `page_size` to change the page \
          size.\n\
-         - Background operations: copying a page or a grid returns an operation ID; poll the \
-         matching `get_*_operation_status` tool until it reports completion instead of \
-         repeating the copy.\n\
-         - Finding operations: `api_search` searches all Wiki API operations by words in          English or Russian (names, summaries, paths), including tools not enabled here, and          tells which flag enables them. Use it when no listed tool fits. `api_request` calls          any API path (`/v1/...`) within the server's access level; toolsets do not limit it.          Prefer the dedicated tool when it is registered: it validates arguments and          documents the schema.\n\
+         - Background operations: copying a page (`clone_page`) or a grid (`clone_grid`) and \
+         moving pages (`move_page`) run in the background and return `operation.type` and \
+         `operation.id`. Call `{wait}` with them to wait for the final status instead of \
+         repeating the operation; the `get_*_operation_status` tools return the current \
+         status once.\n\
+         - Finding operations: `api_search` searches all Wiki API operations and the \
+         composite tools by words in English or Russian (names, summaries, paths), including \
+         tools not enabled here, and tells which flag enables them. Use it when no listed \
+         tool fits. `api_request` calls any API path (`/v1/...`) within the server's access \
+         level; toolsets do not limit it. Prefer the dedicated tool when it is registered: it \
+         validates arguments and documents the schema.\n\
          - Large responses are rejected with an error; narrow the request (fewer `fields`, \
          a smaller `page_size`, stricter filters).\n\
          - Reference: tool descriptions end with a link to the Wiki API reference when there \
@@ -425,6 +470,7 @@ pub fn server_instructions(
          exactly that.",
         level = access_name(options.max_access),
         toolsets = registry.enabled_toolsets().join(", "),
+        wait = WAIT_FOR_OPERATION_TOOL,
     )
 }
 
@@ -464,6 +510,12 @@ mod tests {
         );
         assert!(read.contains("allowed directories: none"), "{read}");
         assert!(read.contains("`create_upload_session`"), "{read}");
+        assert!(read.contains("call `upload_attachment`"), "{read}");
+        assert!(read.contains("Call `wait_for_operation`"), "{read}");
+        assert!(
+            read.contains("except the composite tool `wait_for_operation`, which"),
+            "{read}"
+        );
         assert!(read.contains("[redacted]"), "{read}");
         assert!(
             read.contains("Personal data") && read.contains("commits"),
@@ -479,6 +531,15 @@ mod tests {
         assert!(write.contains("(write access)"), "{write}");
         assert!(write.contains("Enabled toolsets: grids;"), "{write}");
         assert!(write.contains("auth login --profile codex"), "{write}");
+        assert!(!write.contains("except the composite"), "{write}");
+        let write = instructions(&ServerOptions {
+            max_access: AccessLevel::Write,
+            ..ServerOptions::default()
+        });
+        assert!(
+            write.contains("composite tools `upload_attachment` and `wait_for_operation`"),
+            "{write}"
+        );
 
         let all = instructions(&ServerOptions {
             max_access: AccessLevel::Destructive,
@@ -500,5 +561,6 @@ mod tests {
         }
         assert!(text.contains("HTTP mode"), "{text}");
         assert!(text.contains("`Authorization`"), "{text}");
+        assert!(!text.contains("`upload_attachment`"), "{text}");
     }
 }
