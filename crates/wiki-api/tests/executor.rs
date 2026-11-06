@@ -354,6 +354,7 @@ async fn wiki_errors_are_parsed() {
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({
             "error_code": "VALIDATION_ERROR",
             "debug_message": "Validation failed",
+            "message": "url: Строка не соответствует шаблону",
             "details": {"body": {"title": [{"debug_message": "field required"}]}}
         })))
         .mount(&server)
@@ -388,6 +389,10 @@ async fn wiki_errors_are_parsed() {
     let e = http_error(err);
     assert_eq!(e.status, 400);
     assert_eq!(e.error_code.as_deref(), Some("VALIDATION_ERROR"));
+    assert_eq!(
+        e.message.as_deref(),
+        Some("url: Строка не соответствует шаблону")
+    );
     assert_eq!(
         e.details,
         Some(json!({"body": {"title": [{"debug_message": "field required"}]}}))

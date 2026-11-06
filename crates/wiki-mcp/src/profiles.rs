@@ -170,6 +170,11 @@ impl ProfileRepo {
         self.save(&document)
     }
 
+    /// Все профили файла в порядке имён.
+    pub fn list(&self) -> anyhow::Result<BTreeMap<String, ProfileSettings>> {
+        Ok(self.load()?.profiles)
+    }
+
     /// Удаляет профиль. Возвращает `true`, если профиль был.
     pub fn remove(&self, name: &str) -> anyhow::Result<bool> {
         let mut document = self.load()?;
@@ -214,8 +219,6 @@ pub fn validate_profile_name(name: &str) -> anyhow::Result<()> {
 
 /// Профиль, готовый к работе: настройки, организация и токен. Тип токена — в
 /// `settings.token_type`.
-// Профиль целиком нужен `serve`, который появится позже.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub settings: ProfileSettings,
@@ -234,8 +237,6 @@ pub fn load_profile(name: &str) -> anyhow::Result<Profile> {
 }
 
 /// То же, что [`load_profile`], с явными файлом профилей и хранилищем токенов.
-// Вызывается из `serve`, который появится позже; пока — только из тестов.
-#[allow(dead_code)]
 pub fn load_profile_with(
     repo: &ProfileRepo,
     store: &dyn TokenStore,

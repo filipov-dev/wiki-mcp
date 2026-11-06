@@ -5,23 +5,30 @@
 #   scripts/ci/musl-smoke.sh <binary> [--with-secret-service]
 #
 # Без флага образ не меняется (пакеты не ставятся):
-#   - бинарник запускается (--version, --help, auth --help, auth login --help);
-#   - auth status без Secret Service завершается понятной ошибкой с подсказкой
-#     про хранилище токенов, без паники.
+#   - бинарник запускается (--version, --help, auth --help, auth login --help,
+#     serve --help);
+#   - auth status и serve без Secret Service завершаются понятной ошибкой
+#     с подсказкой про хранилище токенов, без паники; serve ничего не пишет
+#     в stdout.
 # С --with-secret-service скрипт ставит D-Bus, gnome-keyring и secret-tool
 # (apk или apt-get, нужен root), поднимает сессионную шину с разблокированным
 # хранилищем и проверяет настоящий путь токена через Secret Service (ставит и
-# ca-certificates: без корневых сертификатов системы HTTPS-клиент не создаётся,
-# а в Debian slim их нет):
+# ca-certificates: без корневых сертификатов системы serve не создаёт
+# HTTPS-клиент, а в Debian slim их нет):
 #   - auth login --skip-check сохраняет тестовый токен (скрытый ввод через pty);
 #   - secret-tool (libsecret) видит ту же запись;
 #   - в profiles.toml есть организация и тип токена, но нет токена;
 #   - auth login --token-stdin --token-type iam заменяет токен и тип;
 #   - auth status --skip-check видит токен, тип и организацию, но не печатает
 #     токен;
+#   - serve --status с --allow-destructive без --allow-write показывает
+#     уровень destructive, тип токена, организацию и разрешённые каталоги;
+#   - serve отвечает на MCP initialize и tools/list через stdio: в режиме
+#     чтения нет пишущих инструментов, но есть api_request и api_search,
+#     с --allow-destructive есть пишущие и удаляющие;
 #   - auth logout удаляет запись.
-# Токен и ID организации — фиктивные значения, к Wiki API скрипт не обращается.
-# Проверки serve (MCP-сессия через stdio) добавляются вместе с подкомандой.
+# Токен и ID организации — фиктивные значения, к Wiki API скрипт не
+# обращается: MCP-сессия не вызывает инструменты.
 set -eu
 
 log() { printf '%s\n' "$*" >&2; }
@@ -74,11 +81,24 @@ no_token() {
   fi
 }
 
+# MCP-сессия через stdio: initialize, initialized, tools/list. Пауза перед
+# закрытием stdin даёт серверу ответить: на EOF он завершается. Аргументы —
+# дополнительные флаги serve.
+mcp_session() {
+  {
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"musl-smoke","version":"0"}}}'
+    sleep 1
+    printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    sleep 3
+  } | timeout 30 "$BIN" serve --profile "$PROFILE" "$@" >"$WORK/mcp.out" 2>"$WORK/mcp.err"
+}
+
 # --- Без Secret Service ---------------------------------------------------------
 if [ -z "${SMOKE_IN_SESSION:-}" ]; then
   log "==> --version"
   "$BIN" --version
-  for args in "--help" "auth --help" "auth login --help"; do
+  for args in "--help" "auth --help" "auth login --help" "serve --help"; do
     log "==> $args"
     # shellcheck disable=SC2086 # аргументы разделяются намеренно
     "$BIN" $args >"$WORK/help.out" 2>&1 || { cat "$WORK/help.out" >&2; die "$args завершился с ошибкой"; }
@@ -98,6 +118,18 @@ if [ -z "$MODE" ]; then
   grep -q 'Secret Service' "$WORK/status.err" \
     || { cat "$WORK/status.err" >&2; die "auth status завершился без подсказки про Secret Service"; }
   sed 's/^/    /' "$WORK/status.err" >&2
+
+  log "==> serve без Secret Service: ожидается понятная ошибка"
+  if mcp_session; then
+    die "serve запустился без токена"
+  fi
+  no_panic "$WORK/mcp.err" "serve"
+  grep -q "cannot load profile \`$PROFILE\`" "$WORK/mcp.err" \
+    || { cat "$WORK/mcp.err" >&2; die "serve завершился без ожидаемой ошибки"; }
+  grep -q 'Secret Service' "$WORK/mcp.err" \
+    || { cat "$WORK/mcp.err" >&2; die "serve завершился без подсказки про Secret Service"; }
+  sed 's/^/    /' "$WORK/mcp.err" >&2
+  [ ! -s "$WORK/mcp.out" ] || die "serve писал в stdout без MCP-сессии"
   log "==> Готово: бинарник работает без дополнительных пакетов"
   exit 0
 fi
@@ -190,6 +222,52 @@ grep -q "Org: *Yandex 360 \`$ORG_ID\`" "$WORK/status.out" \
 no_token "$WORK/status.out" "auth status"
 sed 's/^/    /' "$WORK/status.out" >&2
 
+log "==> serve --status --allow-destructive"
+"$BIN" serve --status --profile "$PROFILE" --allow-destructive --allow-path "$WORK" \
+  >"$WORK/serve-status.out" 2>&1 \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status завершился с ошибкой"; }
+no_panic "$WORK/serve-status.out" "serve --status"
+no_token "$WORK/serve-status.out" "serve --status"
+grep -q 'Access: *destructive (read, write and delete tools' "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал уровень destructive"; }
+grep -q 'Type: *Yandex Cloud IAM token' "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал тип токена"; }
+grep -q "Org: *Yandex 360 \`$ORG_ID\`" "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал организацию"; }
+grep -q '^Files: ' "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал разрешённые каталоги"; }
+sed 's/^/    /' "$WORK/serve-status.out" >&2
+
+log "==> serve: MCP initialize и tools/list (только чтение)"
+mcp_session || true
+no_panic "$WORK/mcp.err" "serve"
+no_token "$WORK/mcp.out" "serve"
+no_token "$WORK/mcp.err" "serve"
+if ! grep -q '"id":1,.*"serverInfo"' "$WORK/mcp.out"; then
+  cat "$WORK/mcp.out" "$WORK/mcp.err" >&2
+  die "serve не ответил на initialize"
+fi
+if ! grep -q '"id":2,.*"tools"' "$WORK/mcp.out"; then
+  cat "$WORK/mcp.out" "$WORK/mcp.err" >&2
+  die "serve не ответил на tools/list"
+fi
+grep -q '"name":"get_page"' "$WORK/mcp.out" || die "в tools/list нет get_page"
+grep -q '"name":"api_search"' "$WORK/mcp.out" || die "в tools/list нет api_search"
+grep -q '"name":"api_request"' "$WORK/mcp.out" || die "в tools/list нет api_request"
+if grep -q '"readOnlyHint":false' "$WORK/mcp.out" || grep -q '"name":"create_page"' "$WORK/mcp.out"; then
+  die "в режиме чтения зарегистрированы пишущие инструменты"
+fi
+log "    tools/list: $(grep -o '"name":"[a-z0-9_]*"' "$WORK/mcp.out" | wc -l | tr -d ' ') инструментов"
+
+log "==> serve --allow-destructive: пишущие и удаляющие инструменты"
+mcp_session --allow-destructive || true
+no_panic "$WORK/mcp.err" "serve --allow-destructive"
+grep -q '"name":"create_page"' "$WORK/mcp.out" \
+  || { cat "$WORK/mcp.out" "$WORK/mcp.err" >&2; die "с --allow-destructive нет create_page"; }
+grep -q '"destructiveHint":true' "$WORK/mcp.out" \
+  || die "с --allow-destructive нет удаляющих инструментов"
+log "    tools/list: $(grep -o '"name":"[a-z0-9_]*"' "$WORK/mcp.out" | wc -l | tr -d ' ') инструментов"
+
 log "==> auth logout"
 "$BIN" auth logout --profile "$PROFILE" >"$WORK/logout.out" 2>&1 \
   || { cat "$WORK/logout.out" >&2; die "auth logout завершился с ошибкой"; }
@@ -197,4 +275,4 @@ if secret-tool lookup service "$SERVICE" username "$PROFILE" >/dev/null 2>&1; th
   die "после logout запись осталась в Secret Service"
 fi
 
-log "==> Готово: токен сохраняется, читается и удаляется через Secret Service"
+log "==> Готово: токен сохраняется, читается и удаляется через Secret Service, serve отвечает"
