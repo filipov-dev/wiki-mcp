@@ -24,6 +24,8 @@ use wiki_api::executor::{ApiClient, ApiRequest, Credentials, OrgId};
 use wiki_api::spec::{AccessLevel, OperationDef};
 
 use crate::ServerOptions;
+use crate::api_request::prepare;
+use crate::api_search::search;
 use crate::error::ToolError;
 use crate::registry::{ToolKind, ToolRegistry, access_name};
 use crate::request::build_request;
@@ -148,12 +150,21 @@ impl WikiServer {
                 )),
             };
         };
+        if let ToolKind::ApiSearch = tool.kind {
+            // Поиск читает только таблицу операций: токен не нужен.
+            return Ok(match search(&args, registry) {
+                Ok(text) => success(text),
+                Err(err) => failure(&err),
+            });
+        }
         let client = match self.client_for(extensions) {
             Ok(client) => client,
             Err(err) => return Ok(failure(&err)),
         };
         let result = match tool.kind {
             ToolKind::Operation(op) => self.call_operation(&client, op, args).await,
+            ToolKind::ApiRequest => self.call_api_request(&client, args).await,
+            ToolKind::ApiSearch => Err(ToolError::new("`api_search` is handled above")),
         };
         // Защита в глубину: токен не попадает в ответ агенту, даже если API его отразил.
         Ok(match result {
@@ -202,6 +213,22 @@ impl WikiServer {
         let request = build_request(op, &args)?;
         tracing::debug!(tool = op.tool_name, path = %request.path, "вызов операции Wiki API");
         execute(client, request).await
+    }
+
+    async fn call_api_request(
+        &self,
+        client: &ApiClient,
+        args: JsonObject,
+    ) -> Result<String, ToolError> {
+        let prepared = prepare(&args, self.inner.options.max_access)?;
+        tracing::debug!(
+            method = prepared.request.method.as_str(),
+            path = %prepared.request.path,
+            operation = prepared.operation.map(|op| op.tool_name),
+            access = access_name(prepared.access),
+            "api_request"
+        );
+        execute(client, prepared.request).await
     }
 }
 
@@ -314,6 +341,7 @@ pub fn server_instructions(options: &ServerOptions, registry: &ToolRegistry) -> 
          - Background operations: copying a page or a grid returns an operation ID; poll the \
          matching `get_*_operation_status` tool until it reports completion instead of \
          repeating the copy.\n\
+         - Finding operations: `api_search` searches all Wiki API operations by words in          English or Russian (names, summaries, paths), including tools not enabled here, and          tells which flag enables them. Use it when no listed tool fits. `api_request` calls          any API path (`/v1/...`) within the server's access level; toolsets do not limit it.          Prefer the dedicated tool when it is registered: it validates arguments and          documents the schema.\n\
          - Large responses are rejected with an error; narrow the request (fewer `fields`, \
          a smaller `page_size`, stricter filters).\n\
          - Reference: tool descriptions end with a link to the Wiki API reference when there \
@@ -347,6 +375,8 @@ mod tests {
         assert!(read.contains("`users/name/page`"), "{read}");
         assert!(read.contains("numeric ID"), "{read}");
         assert!(read.contains("next_cursor"), "{read}");
+        assert!(read.contains("`api_search`"), "{read}");
+        assert!(read.contains("`api_request`"), "{read}");
         assert!(read.contains("never passed in tool arguments"), "{read}");
         assert!(
             read.contains("Never ask the user to paste tokens"),

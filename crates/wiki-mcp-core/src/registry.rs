@@ -11,6 +11,9 @@
 //!
 //! Схема аргументов инструмента — `input_schema` операции без изменений, описание —
 //! [`OperationDef::tool_description`] и уровень доступа.
+//!
+//! Встроенные инструменты [`crate::API_REQUEST_TOOL`] и [`crate::API_SEARCH_TOOL`] регистрируются всегда:
+//! первый сам проверяет уровень доступа каждого запроса, второй только читает таблицу операций.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +22,8 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use wiki_api::spec::{AccessLevel, HttpMethod, OperationDef, ParamType, ResponseKind, operations};
 
 use crate::ServerOptions;
+use crate::api_request::api_request_tool;
+use crate::api_search::api_search_tool;
 use crate::toolsets::effective_toolsets;
 
 /// Что выполняет инструмент.
@@ -26,6 +31,10 @@ use crate::toolsets::effective_toolsets;
 pub enum ToolKind {
     /// Сгенерированная операция Wiki API.
     Operation(&'static OperationDef),
+    /// Запрос к произвольному пути API ([`crate::API_REQUEST_TOOL`]).
+    ApiRequest,
+    /// Поиск по операциям API ([`crate::API_SEARCH_TOOL`]).
+    ApiSearch,
 }
 
 /// Зарегистрированный инструмент: описание для `tools/list` и обработчик.
@@ -78,9 +87,19 @@ impl ToolRegistry {
                     tool,
                     kind: ToolKind::Operation(op),
                     access: op.access,
-                });
+                })?;
             }
         }
+        registry.push(RegisteredTool {
+            tool: api_request_tool(options.max_access),
+            kind: ToolKind::ApiRequest,
+            access: options.max_access,
+        })?;
+        registry.push(RegisteredTool {
+            tool: api_search_tool(),
+            kind: ToolKind::ApiSearch,
+            access: AccessLevel::Read,
+        })?;
         Ok(registry)
     }
 
@@ -105,13 +124,18 @@ impl ToolRegistry {
         self.max_access
     }
 
-    fn push(&mut self, tool: RegisteredTool) {
-        self.index
-            .insert(tool.tool.name.to_string(), self.tools.len());
+    fn push(&mut self, tool: RegisteredTool) -> Result<(), String> {
+        let name = tool.tool.name.to_string();
+        if self.index.contains_key(&name) {
+            return Err(format!("duplicate tool name `{name}`"));
+        }
+        self.index.insert(name, self.tools.len());
         self.tools.push(tool);
+        Ok(())
     }
 
-    /// Зарегистрированные инструменты в порядке регистрации (операции по имени).
+    /// Зарегистрированные инструменты в порядке регистрации: операции по имени, затем
+    /// встроенные.
     pub fn iter(&self) -> impl Iterator<Item = &RegisteredTool> {
         self.tools.iter()
     }
@@ -256,6 +280,7 @@ mod tests {
 
     use super::*;
     use crate::toolsets::default_toolsets;
+    use crate::{API_REQUEST_TOOL, API_SEARCH_TOOL};
 
     fn options(max_access: AccessLevel, toolsets: Option<&[&str]>) -> ServerOptions {
         ServerOptions {
@@ -269,7 +294,10 @@ mod tests {
         Some(&["all"])
     }
 
-    /// Операции уровня и наборов, доступные этому реестру.
+    /// Встроенные инструменты: `api_request` и `api_search`.
+    const BUILTIN: usize = 2;
+
+    /// Операции уровня и наборов, доступные этому реестру, и встроенные инструменты.
     fn expected(access: AccessLevel, toolsets: &[&str]) -> usize {
         operations()
             .iter()
@@ -277,6 +305,7 @@ mod tests {
                 access.allows(op.access) && toolsets.contains(&op.toolset) && !uses_local_files(op)
             })
             .count()
+            + BUILTIN
     }
 
     fn all_slugs() -> Vec<&'static str> {
@@ -356,6 +385,8 @@ mod tests {
         let read = ToolRegistry::new(&options(AccessLevel::Read, all())).unwrap();
         assert_eq!(read.len(), expected(AccessLevel::Read, &slugs));
         assert!(read.iter().all(|t| t.access == AccessLevel::Read));
+        assert!(read.get(API_REQUEST_TOOL).is_some());
+        assert!(read.get(API_SEARCH_TOOL).is_some());
         assert!(read.get("get_page").is_some());
         assert!(read.get("search").is_some(), "чтение через POST");
         assert!(
@@ -404,7 +435,11 @@ mod tests {
         assert!(!chosen.is_empty());
         assert!(chosen.iter().all(|t| match t.kind {
             ToolKind::Operation(op) => op.toolset == "grids" || op.toolset == "extra",
+            ToolKind::ApiRequest | ToolKind::ApiSearch => true,
         }));
+        // Встроенные инструменты не зависят от наборов.
+        assert!(chosen.get(API_REQUEST_TOOL).is_some());
+        assert!(chosen.get(API_SEARCH_TOOL).is_some());
         assert!(chosen.get("get_page").is_none());
         assert!(chosen.get("get_grid").is_some());
         assert!(chosen.get("list_spaces").is_some());
@@ -433,6 +468,27 @@ mod tests {
             .unwrap();
         assert!(reason.contains("toolset `access`"), "{reason}");
         assert!(reason.contains("--toolsets"), "{reason}");
+    }
+
+    #[test]
+    fn builtin_tools_follow_access_level() {
+        for access in [
+            AccessLevel::Read,
+            AccessLevel::Write,
+            AccessLevel::Destructive,
+        ] {
+            let registry = ToolRegistry::new(&options(access, None)).unwrap();
+            let request = registry.get(API_REQUEST_TOOL).unwrap();
+            assert_eq!(request.access, access);
+            let a = request.tool.annotations.as_ref().unwrap();
+            assert_eq!(a.read_only_hint, Some(access == AccessLevel::Read));
+            let search = registry.get(API_SEARCH_TOOL).unwrap();
+            assert_eq!(search.access, AccessLevel::Read);
+        }
+        // Имена встроенных инструментов не совпадают с операциями.
+        for name in [API_REQUEST_TOOL, API_SEARCH_TOOL] {
+            assert!(wiki_api::spec::find(name).is_none(), "{name}");
+        }
     }
 
     #[test]

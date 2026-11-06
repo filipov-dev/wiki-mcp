@@ -2942,6 +2942,7 @@ dependencies = [
 name = "wiki-mcp-core"
 version = "0.1.0"
 dependencies = [
+ "percent-encoding",
  "rmcp",
  "serde_json",
  "tokio",

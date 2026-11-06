@@ -9,7 +9,7 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
 use wiki_api::executor::{ApiClient, ClientConfig, Credentials, OrgId, RetryPolicy};
 use wiki_api::{AccessLevel, ApiToken};
-use wiki_mcp_core::{ServerOptions, WikiServer};
+use wiki_mcp_core::{API_REQUEST_TOOL, API_SEARCH_TOOL, ServerOptions, WikiServer};
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -357,7 +357,8 @@ async fn access_levels_change_the_tool_list() {
         .iter()
         .filter(|op| !wiki_mcp_core::registry::uses_local_files(op))
         .count();
-    assert_eq!(tools.len(), expected);
+    // Плюс встроенные `api_request` и `api_search`.
+    assert_eq!(tools.len(), expected + 2);
     all.cancel().await.unwrap();
     server.await.unwrap();
 }
@@ -370,10 +371,17 @@ async fn toolsets_narrow_the_tool_list() {
     let tools = grids.list_all_tools().await.unwrap();
     assert!(!tools.is_empty());
     for tool in &tools {
+        if tool.name == API_REQUEST_TOOL || tool.name == API_SEARCH_TOOL {
+            continue;
+        }
         let op = wiki_api::spec::find(&tool.name).unwrap();
         assert_eq!(op.toolset, "grids", "{}", tool.name);
     }
-    assert!(names(&tools).contains(&"delete_grid"));
+    let listed = names(&tools);
+    assert!(listed.contains(&"delete_grid"));
+    // Встроенные инструменты регистрируются при любых наборах.
+    assert!(listed.contains(&API_REQUEST_TOOL));
+    assert!(listed.contains(&API_SEARCH_TOOL));
     grids.cancel().await.unwrap();
     server.await.unwrap();
 
@@ -397,4 +405,180 @@ async fn toolsets_narrow_the_tool_list() {
     server.await.unwrap();
 
     assert!(WikiServer::new(client(&api), options(AccessLevel::Read, Some(&["nope"]))).is_err());
+}
+
+#[tokio::test]
+async fn api_request_respects_access() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/pages/42/comments"))
+        .and(query_param("page_size", "5"))
+        .and(header(
+            "authorization",
+            format!("OAuth {TEST_TOKEN}").as_str(),
+        ))
+        .and(header("x-cloud-org-id", TEST_ORG))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+        .expect(1)
+        .mount(&api)
+        .await;
+    // Поиск — POST, но уровень чтения.
+    Mock::given(method("POST"))
+        .and(path("/v1/search"))
+        .and(body_json(json!({"query": "wiki"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [{"id": 1}]})))
+        .expect(1)
+        .mount(&api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/pages/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 7})))
+        .expect(1)
+        .mount(&api)
+        .await;
+
+    // Режим чтения: `api_request` зарегистрирован и только читает.
+    let (read, server) = start(&api, options(AccessLevel::Read, None)).await;
+    let tools = read.list_all_tools().await.unwrap();
+    let tool = tools.iter().find(|t| t.name == API_REQUEST_TOOL).unwrap();
+    assert_eq!(
+        tool.annotations.as_ref().unwrap().read_only_hint,
+        Some(true)
+    );
+
+    let result = call(
+        &read,
+        API_REQUEST_TOOL,
+        json!({"method": "GET", "path": "/v1/pages/42/comments", "query": {"page_size": 5}}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    assert_eq!(text(&result), r#"{"results":[]}"#);
+
+    let result = call(
+        &read,
+        API_REQUEST_TOOL,
+        json!({"method": "POST", "path": "/v1/search", "body": {"query": "wiki"}}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+
+    // Запись без --allow-write отклоняется до отправки (mock POST вызывается один раз ниже).
+    let result = call(
+        &read,
+        API_REQUEST_TOOL,
+        json!({"method": "POST", "path": "/v1/pages/42/comments", "body": {"body": "x"}}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    let message = text(&result);
+    assert!(message.contains("needs write access"), "{message}");
+    assert!(message.contains("`create_comment`"), "{message}");
+    assert!(message.contains("--allow-write"), "{message}");
+
+    // Изменение прав доступа — уровень удаления, даже для POST.
+    let result = call(
+        &read,
+        API_REQUEST_TOOL,
+        json!({"method": "POST", "path": "/v1/pages/42/access", "body": {}}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        text(&result).contains("--allow-destructive"),
+        "{}",
+        text(&result)
+    );
+
+    // Заголовки и полные URL не принимаются.
+    let result = call(
+        &read,
+        API_REQUEST_TOOL,
+        json!({"method": "GET", "path": "/v1/pages/42", "headers": {"Authorization": "OAuth x"}}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        text(&result).contains("unknown argument(s) `headers`"),
+        "{}",
+        text(&result)
+    );
+    let result = call(
+        &read,
+        API_REQUEST_TOOL,
+        json!({"method": "GET", "path": "https://example.invalid/v1/pages/42"}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(text(&result).contains("full URLs"), "{}", text(&result));
+    read.cancel().await.unwrap();
+    server.await.unwrap();
+
+    // С --allow-write тот же запрос уходит в API.
+    let (write, server) = start(&api, options(AccessLevel::Write, None)).await;
+    let result = call(
+        &write,
+        API_REQUEST_TOOL,
+        json!({"method": "POST", "path": "/v1/pages/42/comments", "body": {"body": "x"}}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    assert_eq!(text(&result), r#"{"id":7}"#);
+    write.cancel().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn api_search_finds_disabled_operations() {
+    let api = MockServer::start().await;
+    let (client, server) = start(&api, options(AccessLevel::Read, None)).await;
+
+    let result = call(&client, API_SEARCH_TOOL, json!({"query": "строки таблицы"})).await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    let found: Value = serde_json::from_str(&text(&result)).unwrap();
+    let rows = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["tool_name"] == "add_grid_rows")
+        .unwrap_or_else(|| panic!("{found}"));
+    assert_eq!(rows["registered"], false);
+    assert_eq!(rows["enable_with"], "--allow-write");
+
+    let result = call(&client, API_SEARCH_TOOL, json!({"query": "вложения"})).await;
+    let found: Value = serde_json::from_str(&text(&result)).unwrap();
+    let list = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["tool_name"] == "list_attachments")
+        .unwrap_or_else(|| panic!("{found}"));
+    assert_eq!(list["registered"], true);
+
+    let result = call(
+        &client,
+        API_SEARCH_TOOL,
+        json!({"query": "доступ к странице"}),
+    )
+    .await;
+    let found: Value = serde_json::from_str(&text(&result)).unwrap();
+    let access = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["tool_name"] == "create_page_access")
+        .unwrap_or_else(|| panic!("{found}"));
+    assert_eq!(access["registered"], false);
+    assert_eq!(
+        access["enable_with"],
+        "--allow-destructive --toolsets access"
+    );
+
+    let result = call(&client, API_SEARCH_TOOL, json!({"tool_name": "get_grid"})).await;
+    let found: Value = serde_json::from_str(&text(&result)).unwrap();
+    assert_eq!(found["registered"], true);
+    assert_eq!(found["input_schema"]["type"], "object");
+
+    client.cancel().await.unwrap();
+    server.await.unwrap();
 }
