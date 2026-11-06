@@ -1,0 +1,82 @@
+# CI для wiki-mcp-server.
+# PR и push в main: проверки Rust на Linux, статическая сборка под Linux (musl)
+# с запуском в Alpine и Debian slim и пробная сборка universal-бинарника на
+# self-hosted macOS-раннере (workflow verify).
+#
+# Все задачи идут на self-hosted раннерах, общих с другими проектами, облачная
+# квота не тратится: Linux — парк [ "self-hosted", "fast" ] (два раннера, по
+# одному слоту на хост, у каждого задания чистое окружение и свой Docker),
+# macOS — [ "self-hosted", "macos" ] (один раннер). Windows-раннер
+# ([ "self-hosted", "windows" ], один) пока не используется. Новой задаче нужен
+# runs_on.
+#
+# Нагрузка: один прогон verify — две Linux-задачи и одна macOS. Не держите в
+# очереди больше одного прогона: один push на PR, без лишних коммитов слияния.
+# SourceCraft CI читает этот файл только из main.
+
+on:
+  push:
+    - workflows:
+        - verify
+      filter:
+        branches:
+          - main
+      skip_on_pull_request: true
+  pull_request:
+    - workflows:
+        - verify
+
+workflows:
+  verify:
+    # Сборка musl (cargo-zigbuild) на части хостов не укладывается в
+    # платформенный дефолт куба 20 минут.
+    settings:
+      max_cube_duration: 60m
+    tasks:
+      - verify-linux
+      - verify-linux-musl-x86_64
+      - build-macos
+
+tasks:
+  - name: verify-linux
+    runs_on: [ "self-hosted", "fast" ]
+    cubes:
+      - name: rust-checks
+        image: docker.io/library/rust:1.99.1-bookworm
+        env:
+          CI: "true"
+          CARGO_TERM_COLOR: never
+        script:
+          - bash scripts/ci/linux-verify.sh
+
+  # Статический бинарник (musl) и его запуск в чистых образах. Docker-кубы одной
+  # задачи видят общий рабочий каталог, поэтому бинарник из куба сборки доступен
+  # следующим кубам с другими образами.
+  - name: verify-linux-musl-x86_64
+    runs_on: [ "self-hosted", "fast" ]
+    cubes:
+      - name: build
+        image: docker.io/library/rust:1.99.1-bookworm
+        env:
+          CI: "true"
+          CARGO_TERM_COLOR: never
+        script:
+          - bash scripts/release/musl-build.sh x86_64 target/musl-smoke
+      - name: alpine
+        image: docker.io/library/alpine:3.22
+        script:
+          - sh scripts/ci/musl-smoke.sh target/musl-smoke/wiki-mcp
+      - name: debian-slim
+        image: docker.io/library/debian:bookworm-slim
+        script:
+          - sh scripts/ci/musl-smoke.sh target/musl-smoke/wiki-mcp
+
+  - name: build-macos
+    runs_on: [ "self-hosted", "macos" ]
+    cubes:
+      - name: universal-binary
+        env:
+          CI: "true"
+          CARGO_TERM_COLOR: never
+        script:
+          - bash scripts/ci/macos-build.sh
