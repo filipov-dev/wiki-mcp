@@ -412,9 +412,9 @@ fn response_kind(spec: &Value, operation_id: &str, method: &str, op: &Value) -> 
 
 /// Описание аргумента с файлом: агент передаёт путь к файлу, а не его содержимое.
 fn file_description(description: &str) -> String {
-    let note = "Absolute path to a local file; the server reads it and sends its content as \
-                the raw request body (application/octet-stream). The file must not be empty \
-                and must not exceed 16 MiB.";
+    let note = "Абсолютный путь к локальному файлу: сервер читает его и отправляет \
+                содержимое сырым телом запроса (application/octet-stream). Файл не пустой \
+                и не больше 16 МиБ.";
     let text = description.trim();
     if text.is_empty() {
         note.to_owned()

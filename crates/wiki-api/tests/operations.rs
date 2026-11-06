@@ -379,7 +379,7 @@ fn body_kind_matches_params() {
                     "{}",
                     op.tool_name
                 );
-                assert!(bodies[0].description.contains("16 MiB"), "{}", op.tool_name);
+                assert!(bodies[0].description.contains("16 МиБ"), "{}", op.tool_name);
             }
         }
         for param in op.params {

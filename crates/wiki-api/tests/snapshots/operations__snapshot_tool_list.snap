@@ -51,7 +51,7 @@ expression: "json!({\"toolsets\": sets, \"tools\": tools})"
     {
       "access": "write",
       "args": {
-        "body": "object",
+        "body": "any",
         "fields": "string?",
         "idx": "integer",
         "is_silent": "boolean?"
@@ -160,6 +160,18 @@ expression: "json!({\"toolsets\": sets, \"tools\": tools})"
     {
       "access": "destructive",
       "args": {
+        "idx": "integer",
+        "prevent_selflock": "boolean?"
+      },
+      "body": null,
+      "name": "delete_all_page_accesses",
+      "request": "DELETE /v1/pages/{idx}/access",
+      "response": "Json",
+      "toolset": "access"
+    },
+    {
+      "access": "destructive",
+      "args": {
         "file_id": "integer",
         "idx": "integer"
       },
@@ -214,18 +226,6 @@ expression: "json!({\"toolsets\": sets, \"tools\": tools})"
       "body": null,
       "name": "delete_page_access",
       "request": "DELETE /v1/pages/{idx}/access/{access_id}",
-      "response": "Json",
-      "toolset": "access"
-    },
-    {
-      "access": "destructive",
-      "args": {
-        "idx": "integer",
-        "prevent_selflock": "boolean?"
-      },
-      "body": null,
-      "name": "delete_page_accesses",
-      "request": "DELETE /v1/pages/{idx}/access",
       "response": "Json",
       "toolset": "access"
     },
@@ -687,7 +687,7 @@ expression: "json!({\"toolsets\": sets, \"tools\": tools})"
       "access": "write",
       "args": {
         "allow_merge": "boolean?",
-        "body": "object",
+        "body": "any",
         "fields": "string?",
         "idx": "integer",
         "is_silent": "boolean?"
@@ -715,10 +715,11 @@ expression: "json!({\"toolsets\": sets, \"tools\": tools})"
     {
       "access": "write",
       "args": {
+        "file": "string",
         "part_number": "integer",
         "session_id": "string"
       },
-      "body": null,
+      "body": "Binary",
       "name": "upload_file_part",
       "request": "PUT /v1/upload_sessions/{session_id}/upload_part",
       "response": "Json",
@@ -728,7 +729,7 @@ expression: "json!({\"toolsets\": sets, \"tools\": tools})"
   "toolsets": [
     {
       "default_enabled": true,
-      "description": "Страницы: чтение, создание, правка, удаление, подстраницы, поиск",
+      "description": "Страницы: чтение, создание, правка, удаление и восстановление, копирование, подстраницы, поиск, текущий пользователь",
       "slug": "pages"
     },
     {
@@ -748,12 +749,12 @@ expression: "json!({\"toolsets\": sets, \"tools\": tools})"
     },
     {
       "default_enabled": false,
-      "description": "Права доступа к страницам",
+      "description": "Персональные права доступа к страницам",
       "slug": "access"
     },
     {
       "default_enabled": false,
-      "description": "Операции, которых нет в справочнике Wiki API",
+      "description": "Операции из официальной спецификации, которых нет в справочнике Wiki API",
       "slug": "extra"
     }
   ]

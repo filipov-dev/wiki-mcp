@@ -5,8 +5,8 @@ expression: "snapshot_view(op(\"create_page\"))"
 {
   "access": "Write",
   "body": "Json",
-  "description": "",
-  "docs_url": null,
+  "description": "Создаёт страницу по адресу `slug` с названием `title` и необязательным исходным текстом `content` в разметке Вики. Если адрес занят, вернётся ошибка. `access_policy` задаёт режим доступа: `inherited` (как у родительской страницы), `all_staff` (всем сотрудникам, роль в `all_staff_role`) или `custom` (персональные доступы). В ответе — параметры новой страницы; её `id` передавайте как `idx` в другие операции.",
+  "docs_url": "https://yandex.ru/support/wiki/ru/api-ref/pages/pages__create_page",
   "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -79,12 +79,12 @@ expression: "snapshot_view(op(\"create_page\"))"
         "type": "object"
       },
       "fields": {
-        "description": "fields",
+        "description": "Дополнительные блоки ответа через запятую: `content`, `attributes`, `breadcrumbs`, `redirect`, `owner`, `access_policy`, `access_lists`, `last_revision_id`. Без параметра возвращаются только `id`, `slug`, `title` и `page_type`.",
         "type": "string"
       },
       "is_silent": {
         "default": false,
-        "description": "Не отправлять уведомление о создании страницы подписчикам",
+        "description": "Если `true`, не отправлять подписчикам уведомление об изменении.",
         "type": "boolean"
       }
     },
@@ -96,14 +96,14 @@ expression: "snapshot_view(op(\"create_page\"))"
   "method": "POST",
   "params": [
     {
-      "description": "fields",
+      "description": "Дополнительные блоки ответа через запятую: `content`, `attributes`, `breadcrumbs`, `redirect`, `owner`, `access_policy`, `access_lists`, `last_revision_id`. Без параметра возвращаются только `id`, `slug`, `title` и `page_type`.",
       "location": "Query",
       "name": "fields",
       "required": false,
       "value_type": "String"
     },
     {
-      "description": "Не отправлять уведомление о создании страницы подписчикам",
+      "description": "Если `true`, не отправлять подписчикам уведомление об изменении.",
       "location": "Query",
       "name": "is_silent",
       "required": false,
@@ -119,8 +119,8 @@ expression: "snapshot_view(op(\"create_page\"))"
   ],
   "path": "/v1/pages",
   "response": "Json",
-  "summary": "Create Page",
-  "tool_description": "Create Page",
+  "summary": "Создать страницу",
+  "tool_description": "Создать страницу\n\nСоздаёт страницу по адресу `slug` с названием `title` и необязательным исходным текстом `content` в разметке Вики. Если адрес занят, вернётся ошибка. `access_policy` задаёт режим доступа: `inherited` (как у родительской страницы), `all_staff` (всем сотрудникам, роль в `all_staff_role`) или `custom` (персональные доступы). В ответе — параметры новой страницы; её `id` передавайте как `idx` в другие операции.\n\nReference: https://yandex.ru/support/wiki/ru/api-ref/pages/pages__create_page",
   "tool_name": "create_page",
   "toolset": "pages",
   "upstream_operation_id": "wiki_api_b2b_v1_pages_page_create_view_create_page_view"

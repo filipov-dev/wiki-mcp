@@ -5,8 +5,8 @@ expression: "snapshot_view(op(\"search\"))"
 {
   "access": "Read",
   "body": "Json",
-  "description": "",
-  "docs_url": null,
+  "description": "Ищет по тексту страниц и файлов Вики: `query` — текст запроса. `filters`: `type` (`page` или `file`), `authors`, `cluster` (slug раздела), `created_at` и `modified_at` (интервалы `from`/`to`), `show_obsolete`. `order_by`: `relevancy`, `creation_date`, `modified_date`. Разбивка на страницы здесь своя: `cursor` — номер страницы выдачи с 1 (до 500), `limit` — до 50 результатов. `highlight=true` выделяет совпадения тегами `<em>`.",
+  "docs_url": "https://yandex.ru/support/wiki/ru/api-ref/search/search__search",
   "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -217,8 +217,8 @@ expression: "snapshot_view(op(\"search\"))"
   ],
   "path": "/v1/search",
   "response": "Json",
-  "summary": "Search View",
-  "tool_description": "Search View",
+  "summary": "Поиск по Вики",
+  "tool_description": "Поиск по Вики\n\nИщет по тексту страниц и файлов Вики: `query` — текст запроса. `filters`: `type` (`page` или `file`), `authors`, `cluster` (slug раздела), `created_at` и `modified_at` (интервалы `from`/`to`), `show_obsolete`. `order_by`: `relevancy`, `creation_date`, `modified_date`. Разбивка на страницы здесь своя: `cursor` — номер страницы выдачи с 1 (до 500), `limit` — до 50 результатов. `highlight=true` выделяет совпадения тегами `<em>`.\n\nReference: https://yandex.ru/support/wiki/ru/api-ref/search/search__search",
   "tool_name": "search",
   "toolset": "pages",
   "upstream_operation_id": "wiki_api_b2b_v1_search_views_search_view"
