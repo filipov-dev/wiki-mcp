@@ -31,7 +31,7 @@ Tap размещён на SourceCraft, поэтому `brew tap` нужен по
 
 ### Готовый архив
 
-Архивы для macOS (универсальный, подписан и нотаризован), Linux x86_64 и aarch64 (статические, без зависимостей) и `SHA256SUMS` — на [странице релизов](https://sourcecraft.dev/filipov-dev/wiki-mcp/releases).
+Архивы для macOS (универсальный, подписан и нотаризован), Linux x86_64 и aarch64 (статические, без зависимостей), Windows x86_64 (`.zip`, без зависимостей, не подписан) и `SHA256SUMS` — на [странице релизов](https://sourcecraft.dev/filipov-dev/wiki-mcp/releases). Установка в Windows — [docs/install.md](docs/install.md#windows).
 
 ### Из исходников
 

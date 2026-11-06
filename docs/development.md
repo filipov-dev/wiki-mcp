@@ -21,6 +21,21 @@ cargo test
 
 Тесты не обращаются к реальному Wiki API (HTTP подменяется `wiremock`) и не используют системное хранилище токенов.
 
+Готовые сборки: macOS (universal), Linux x86_64 и aarch64 (статические, musl) и Windows x86_64 (`x86_64-pc-windows-msvc`).
+
+### Windows
+
+Сборка — нативная, целевая платформа `x86_64-pc-windows-msvc`: нужны Visual Studio Build Tools с компонентом «Разработка классических приложений на C++» и `rustup`. Релизный бинарник собирается со статическим CRT, чтобы на машине пользователя не требовался Visual C++ Redistributable:
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release --locked --target x86_64-pc-windows-msvc -p wiki-mcp
+cargo clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+cargo test --locked --target x86_64-pc-windows-msvc
+```
+
+Ветки кода для Windows (хранилище токенов в Credential Manager, запуск `claude.cmd`, сравнение файлов без inode в исполнителе, завершение HTTP-режима без SIGTERM) компилируются или выполняются только там, поэтому проверяйте изменения в них этими командами. С macOS и Linux `cargo check --target x86_64-pc-windows-msvc` без Windows SDK не проходит: C-код `aws-lc-sys` требует заголовков Windows.
+
 Запустить CLI из исходников:
 
 ```bash

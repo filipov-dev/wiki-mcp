@@ -6,7 +6,8 @@
 # В CI архивы остаются в задачах, где собраны (артефакты SourceCraft CI не
 # передаются между задачами), а сумма каждого приходит в задачу публикации
 # через outputs задачи. Скрипт пишет <out-dir>/SHA256SUMS в формате sha256sum,
-# строки отсортированы по имени архива. Нужны все три платформы (архивы .tar.gz).
+# строки отсортированы по имени архива. Нужны все четыре платформы; архивы
+# Linux и macOS — .tar.gz, Windows — .zip.
 set -euo pipefail
 
 log() { printf '%s\n' "$*" >&2; }
@@ -17,7 +18,7 @@ TAG="$1"
 OUT="$2"
 shift 2
 
-REQUIRED=(linux-aarch64 linux-x86_64 macos-universal)
+REQUIRED=(linux-aarch64 linux-x86_64 macos-universal windows-x86_64)
 
 lines=()
 seen=" "
@@ -34,7 +35,11 @@ for pair in "$@"; do
   printf '%s' "$sum" | grep -Eq '^[0-9a-f]{64}$' \
     || die "для $platform нет корректной SHA-256 (получено '$sum')"
   seen="$seen$platform "
-  lines+=("$sum  wiki-mcp-$TAG-$platform.tar.gz")
+  case "$platform" in
+    windows-*) ext=zip ;;
+    *) ext=tar.gz ;;
+  esac
+  lines+=("$sum  wiki-mcp-$TAG-$platform.$ext")
 done
 for platform in "${REQUIRED[@]}"; do
   case "$seen" in

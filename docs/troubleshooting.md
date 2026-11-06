@@ -42,6 +42,7 @@ macOS может спросить, разрешить ли `wiki-mcp` досту
 - `connect` и `auth login` по SSH не открывают браузер (как и в Linux без графической сессии и с `--no-browser`): ссылки на создание приложения и получение токена печатаются, откройте их на своём компьютере, а токен вставьте в терминал.
 - В Linux по SSH обычно нет сессии D-Bus и Secret Service — см. [выше](#linux-secret-service-недоступен).
 - В macOS по SSH связка ключей входа может быть заблокирована: разблокируйте её (`security unlock-keychain`) или выполните `connect` в обычном сеансе.
+- В Windows Credential Manager есть только в сеансе, вошедшем с паролем: в SSH-сеансе со входом по ключу, в службе или задаче планировщика без сохранённого пароля `auth` и `serve` падают с ошибкой «A specified logon session does not exist». Выполните `connect` и запускайте MCP-клиент в обычном сеансе пользователя ([Windows](clients.md#windows)) или используйте [HTTP-режим](http.md).
 
 ## «no Wiki token is stored for profile …»
 
