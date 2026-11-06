@@ -12,6 +12,7 @@
 //! - [`org`] — организация Wiki и заголовок, в котором передаётся её ID.
 //! - [`token`] — обёртка токена, которая не попадает в логи и `Debug`.
 
+pub mod auth;
 pub mod executor;
 pub mod org;
 pub mod path;

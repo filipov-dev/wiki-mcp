@@ -300,6 +300,15 @@ tasks:
         image: docker.io/library/debian:bookworm-slim
         script:
           - sh scripts/ci/musl-smoke.sh target/musl-smoke/wiki-mcp
+      # Хранилище токенов: Secret Service (gnome-keyring) ставится в чистый образ.
+      - name: alpine-secret-service
+        image: docker.io/library/alpine:3.22
+        script:
+          - sh scripts/ci/musl-smoke.sh target/musl-smoke/wiki-mcp --with-secret-service
+      - name: debian-slim-secret-service
+        image: docker.io/library/debian:bookworm-slim
+        script:
+          - sh scripts/ci/musl-smoke.sh target/musl-smoke/wiki-mcp --with-secret-service
       # install.sh через `tar -xzO | sh` без сети (адреса file://). В Alpine
       # скачивает busybox wget. В Debian slim нет ни curl, ни wget: сначала
       # проверяется понятная ошибка (код 3 у install-test.sh), затем curl.
