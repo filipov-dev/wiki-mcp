@@ -2943,8 +2943,10 @@ name = "wiki-mcp-core"
 version = "0.1.0"
 dependencies = [
  "percent-encoding",
+ "regex",
  "rmcp",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "wiki-api",

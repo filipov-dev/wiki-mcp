@@ -9,8 +9,12 @@
 //! здесь для него понадобятся флаги, своя настройка без профиля и HTTP-транспорт.
 //!
 //! `serve --status` печатает действующие настройки (профиль, тип токена, организация, уровень
-//! доступа, наборы) и выходит, не запуская сервер и не обращаясь к API.
+//! доступа, наборы, разрешённые каталоги) и выходит, не запуская сервер и не обращаясь к API.
+//!
+//! Локальные файлы (загрузка части файла, скачивание вложений в `save_to`) разрешены только
+//! в рабочем каталоге, временном каталоге и каталогах `--allow-path` (`FilePolicy`).
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -22,8 +26,8 @@ use wiki_api::AccessLevel;
 use wiki_api::auth::{KEYRING_SERVICE, KeyringStore, TokenStore};
 use wiki_api::executor::{ApiClient, ClientConfig, Credentials, OrgId};
 use wiki_mcp_core::{
-    ALL_TOOLSETS, ServerOptions, ToolRegistry, WikiServer, access_from_flags, access_name,
-    default_toolsets, normalize_toolsets,
+    ALL_TOOLSETS, FilePolicy, ServerOptions, ToolRegistry, WikiServer, access_from_flags,
+    access_name, default_toolsets, normalize_toolsets,
 };
 
 use crate::profiles::{
@@ -55,6 +59,13 @@ token is sent as `Authorization: OAuth <token>`, a Yandex Cloud IAM token as \
 `Authorization: Bearer <token>`. The token is never read from environment variables or \
 command-line arguments.
 
+Local files: file arguments of tools (`file` of upload_file_part, `save_to` for attachment \
+downloads) must be inside the server's working directory (unless it is the filesystem root or \
+the home directory), the system temp directory, or a directory given with --allow-path. The \
+temp directory is allowed for scratch files and downloads; other programs share it, so keep \
+nothing private there. Paths are checked after resolving `..` and symbolic links: a link that \
+leads outside these directories is rejected, and existing files are never overwritten.
+
 Logs go to stderr only (stdout carries the MCP protocol). The level comes from --log-level, \
 otherwise from RUST_LOG, otherwise `warn`.")]
 pub struct ServeArgs {
@@ -70,6 +81,9 @@ pub struct ServeArgs {
     /// Comma-separated toolsets to enable, or `all`.
     #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
     pub toolsets: Vec<String>,
+    /// Extra directory that tools may read files from or save files to. Repeatable.
+    #[arg(long, value_name = "DIR")]
+    pub allow_path: Vec<PathBuf>,
     /// Timeout of one API request, in seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
     pub timeout: u64,
@@ -79,8 +93,8 @@ pub struct ServeArgs {
     /// Log level or filter for stderr, e.g. `info` or `wiki_mcp_core=debug`.
     #[arg(long, value_name = "LEVEL")]
     pub log_level: Option<String>,
-    /// Print the effective profile, token type, organization, access level and toolsets,
-    /// then exit without starting the server.
+    /// Print the effective profile, token type, organization, access level, toolsets and
+    /// allowed directories, then exit without starting the server.
     #[arg(long)]
     pub status: bool,
 }
@@ -114,6 +128,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         profile = %setup.profile,
         access = ?setup.options.max_access,
         toolsets = ?setup.options.toolsets,
+        roots = %setup.files.describe_roots(),
         "запуск MCP-сервера Wiki"
     );
     let server = setup.server()?;
@@ -143,10 +158,11 @@ fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Всё, что нужно для запуска сервера: настройки ядра и клиент API.
+/// Всё, что нужно для запуска сервера: настройки ядра, политика файлов и клиент API.
 pub struct Setup {
     pub profile: String,
     pub options: ServerOptions,
+    pub files: FilePolicy,
     pub config: ClientConfig,
 }
 
@@ -162,6 +178,7 @@ impl Setup {
         let profile = load_profile_with(repo, store, profile_name)
             .with_context(|| format!("cannot load profile `{profile_name}`"))?;
         let options = effective_options(args, &profile.settings)?;
+        let files = FilePolicy::with_defaults(&args.allow_path).map_err(|err| anyhow!(err))?;
         // Схема `Authorization` — по типу токена профиля.
         let credentials = match profile.settings.token_type {
             TokenType::OAuth => Credentials::oauth(profile.token),
@@ -174,6 +191,7 @@ impl Setup {
         Ok(Self {
             profile: profile_name.to_owned(),
             options,
+            files,
             config,
         })
     }
@@ -181,7 +199,7 @@ impl Setup {
     pub fn server(self) -> anyhow::Result<WikiServer> {
         let client = ApiClient::new(self.config)
             .map_err(|err| anyhow!("cannot create the Wiki API client: {err}"))?;
-        WikiServer::new(client, self.options).map_err(|err| anyhow!(err))
+        WikiServer::new(client, self.options, self.files).map_err(|err| anyhow!(err))
     }
 }
 
@@ -275,6 +293,7 @@ pub fn status(
         profile: Some(profile.to_owned()),
     };
     let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
+    let files = FilePolicy::with_defaults(&args.allow_path).map_err(|err| anyhow!(err))?;
 
     ui.say(&format!("Profile:   {profile}"));
     ui.say(&format!(
@@ -326,6 +345,7 @@ pub fn status(
         ));
     }
     ui.say(&format!("Tools:     {}", registry.len()));
+    ui.say(&format!("Files:     {}", files.describe_roots()));
     ui.say(&format!("Profiles:  {}", repo.path().display()));
     if !has_token || settings.org.is_none() {
         ui.say("The server cannot start until the profile has a token and an organization.");
@@ -410,6 +430,9 @@ mod tests {
         assert_eq!(args.timeout, 60);
         assert_eq!(args.max_response_bytes, 256 * 1024);
         assert!(!args.status);
+        assert!(args.allow_path.is_empty());
+        let args = parse(&["--allow-path", "/a", "--allow-path", "/b"]);
+        assert_eq!(args.allow_path, [PathBuf::from("/a"), PathBuf::from("/b")]);
         let opts = options(&[], &ProfileSettings::default());
         assert_eq!(opts.max_access, AccessLevel::Read);
         assert_eq!(opts.toolsets, None);
@@ -496,6 +519,9 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Disabled:  access,extra"), "{text}");
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        assert!(text.contains("Files:     "), "{text}");
+        assert!(text.contains(&tmp.display().to_string()), "{text}");
         assert!(!text.contains("serve-test-token"), "{text}");
         assert!(!text.contains("cannot start"), "{text}");
         let destructive = ToolRegistry::new(&ServerOptions {
@@ -575,6 +601,18 @@ mod tests {
         assert!(!format!("{err:#}").contains("serve-test-token"));
 
         assert!(Setup::load(&parse(&["--timeout", "0"]), &store, &repo).is_err());
+        // Несуществующий каталог --allow-path — ошибка запуска, а не тихий пропуск.
+        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
+        let missing = repo.path().with_file_name("missing-dir");
+        let missing = missing.display().to_string();
+        let err = Setup::load(
+            &parse(&["--profile", "ci", "--allow-path", &missing]),
+            &store,
+            &repo,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains("not accessible"), "{err:#}");
         assert!(Setup::load(&parse(&["--profile", "a b"]), &store, &repo).is_err());
     }
 

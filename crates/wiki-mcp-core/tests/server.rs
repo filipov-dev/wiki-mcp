@@ -1,6 +1,7 @@
 //! Сквозная проверка: сервер в процессе, клиент `rmcp` через in-memory транспорт,
 //! Wiki API подменён `wiremock`. Реальный API, keychain и сеть не используются.
 
+use std::path::Path;
 use std::time::Duration;
 
 use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject, Tool};
@@ -9,12 +10,15 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
 use wiki_api::executor::{ApiClient, ClientConfig, Credentials, OrgId, RetryPolicy};
 use wiki_api::{AccessLevel, ApiToken};
-use wiki_mcp_core::{API_REQUEST_TOOL, API_SEARCH_TOOL, ServerOptions, WikiServer};
-use wiremock::matchers::{body_json, header, method, path, query_param};
+use wiki_mcp_core::{API_REQUEST_TOOL, API_SEARCH_TOOL, FilePolicy, ServerOptions, WikiServer};
+use wiremock::matchers::{body_bytes, body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TEST_TOKEN: &str = "test-token-value";
 const TEST_ORG: &str = "test-org";
+/// Значения, похожие на токены по форме (не настоящие).
+const FAKE_OAUTH: &str = "y0_AgAAAAAexampleexampleexampleexampleexampleexample";
+const FAKE_IAM: &str = "t1.9euelZqexample.exampleexampleexampleexampleexampleexample12";
 
 fn client_with(api: &MockServer, credentials: Credentials) -> ApiClient {
     let mut config =
@@ -37,7 +41,15 @@ async fn start_with(
     client: ApiClient,
     options: ServerOptions,
 ) -> (RunningService<RoleClient, ()>, tokio::task::JoinHandle<()>) {
-    let server = WikiServer::new(client, options).unwrap();
+    start_with_files(client, options, FilePolicy::new(&[]).unwrap()).await
+}
+
+async fn start_with_files(
+    client: ApiClient,
+    options: ServerOptions,
+    files: FilePolicy,
+) -> (RunningService<RoleClient, ()>, tokio::task::JoinHandle<()>) {
+    let server = WikiServer::new(client, options, files).unwrap();
     let (server_io, client_io) = tokio::io::duplex(256 * 1024);
     let handle = tokio::spawn(async move {
         let running = server.serve(server_io).await.unwrap();
@@ -353,11 +365,9 @@ async fn access_levels_change_the_tool_list() {
         access.annotations.as_ref().unwrap().destructive_hint,
         Some(true)
     );
-    let expected = wiki_api::spec::operations()
-        .iter()
-        .filter(|op| !wiki_mcp_core::registry::uses_local_files(op))
-        .count();
-    // Плюс встроенные `api_request` и `api_search`.
+    let expected = wiki_api::spec::operations().len();
+    // Все операции (локальный сервер работает с файлами) и встроенные `api_request` и
+    // `api_search`.
     assert_eq!(tools.len(), expected + 2);
     all.cancel().await.unwrap();
     server.await.unwrap();
@@ -404,7 +414,14 @@ async fn toolsets_narrow_the_tool_list() {
     access.cancel().await.unwrap();
     server.await.unwrap();
 
-    assert!(WikiServer::new(client(&api), options(AccessLevel::Read, Some(&["nope"]))).is_err());
+    assert!(
+        WikiServer::new(
+            client(&api),
+            options(AccessLevel::Read, Some(&["nope"])),
+            FilePolicy::new(&[]).unwrap()
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -581,4 +598,284 @@ async fn api_search_finds_disabled_operations() {
 
     client.cancel().await.unwrap();
     server.await.unwrap();
+}
+
+fn display(path: &Path) -> String {
+    path.display().to_string()
+}
+
+#[tokio::test]
+async fn credentials_are_redacted_in_responses_and_errors() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/pages/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1,
+            "content": format!("Bot token: OAuth {FAKE_OAUTH}"),
+            "password": "p@ss-1",
+            "next_cursor": FAKE_OAUTH
+        })))
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/pages/2"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error_code": "VALIDATION_ERROR",
+            "debug_message": format!("bad header Bearer {FAKE_IAM}"),
+            "message": format!("token {FAKE_OAUTH} is invalid"),
+            "details": {"api_key": "k-2"}
+        })))
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/pages/3"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(format!(
+            "<html>proxy https://bot:pw-3@internal.example.test {FAKE_IAM}</html>"
+        )))
+        .mount(&api)
+        .await;
+    // Свой токен сервера, отражённый API, тоже не попадает к агенту.
+    Mock::given(method("GET"))
+        .and(path("/v1/users/me"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"echo": format!("OAuth {TEST_TOKEN}")})),
+        )
+        .mount(&api)
+        .await;
+
+    let (client, server) = start(&api, options(AccessLevel::Read, None)).await;
+
+    let result = call(&client, "get_page_by_id", json!({"idx": 1})).await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    let body = text(&result);
+    assert!(!body.contains("p@ss-1"), "{body}");
+    assert!(body.contains("Bot token: OAuth [redacted]"), "{body}");
+    assert!(body.contains(r#""password":"[redacted]""#), "{body}");
+    // Курсор выдачи нужен агенту как есть.
+    assert!(
+        body.contains(&format!(r#""next_cursor":"{FAKE_OAUTH}""#)),
+        "{body}"
+    );
+    assert!(body.contains("password."), "{body}");
+    assert!(body.contains("1 value(s)"), "{body}");
+
+    let result = call(&client, "get_page_by_id", json!({"idx": 2})).await;
+    assert_eq!(result.is_error, Some(true));
+    let message = text(&result);
+    for secret in [FAKE_IAM, FAKE_OAUTH, "k-2"] {
+        assert!(!message.contains(secret), "{secret}: {message}");
+    }
+    assert!(
+        message.contains("Error code: VALIDATION_ERROR"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Debug message: bad header Bearer [redacted]"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Message: token [redacted] is invalid"),
+        "{message}"
+    );
+    assert!(message.contains(r#""api_key":"[redacted]""#), "{message}");
+    assert!(message.contains("[redacted]\": api_key."), "{message}");
+
+    let result = call(&client, "get_page_by_id", json!({"idx": 3})).await;
+    assert_eq!(result.is_error, Some(true));
+    let message = text(&result);
+    assert!(
+        !message.contains("pw-3") && !message.contains(FAKE_IAM),
+        "{message}"
+    );
+    assert!(message.contains("2 value(s)"), "{message}");
+
+    let result = call(&client, "get_current_user", json!({})).await;
+    assert!(!text(&result).contains(TEST_TOKEN), "{}", text(&result));
+
+    client.cancel().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn files_are_uploaded_and_downloaded_inside_allowed_directories() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path().canonicalize().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().canonicalize().unwrap();
+    let part = root.join("part.bin");
+    std::fs::write(&part, b"part-bytes").unwrap();
+    std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+    let api = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/v1/upload_sessions/s-1/upload_part"))
+        .and(query_param("part_number", "1"))
+        .and(header("content-type", "application/octet-stream"))
+        .and(body_bytes(b"part-bytes".to_vec()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"part_number": 1})))
+        .expect(1)
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/pages/42/attachments/7/download"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/pdf")
+                .set_body_bytes(b"%PDF-1.7 content".to_vec()),
+        )
+        .expect(2)
+        .mount(&api)
+        .await;
+
+    let files = FilePolicy::new(std::slice::from_ref(&root)).unwrap();
+    let (client, server) =
+        start_with_files(self::client(&api), options(AccessLevel::Write, None), files).await;
+
+    let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
+    assert!(instructions.contains(&display(&root)), "{instructions}");
+    let tools = client.list_all_tools().await.unwrap();
+    let listed = names(&tools);
+    for name in ["upload_file_part", "download_attachment"] {
+        assert!(listed.contains(&name), "{name}");
+    }
+
+    // Загрузка части: тело — байты файла.
+    let result = call(
+        &client,
+        "upload_file_part",
+        json!({"session_id": "s-1", "part_number": 1, "file": display(&part)}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    assert_eq!(text(&result), r#"{"part_number":1}"#);
+
+    // Файл вне разрешённых каталогов не читается, запрос не отправляется.
+    let result = call(
+        &client,
+        "upload_file_part",
+        json!({"session_id": "s-1", "part_number": 1, "file": display(&outside.join("secret.txt"))}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    let message = text(&result);
+    assert!(
+        message.contains("outside the allowed directories"),
+        "{message}"
+    );
+    assert!(message.contains("--allow-path"), "{message}");
+
+    // Символическая ссылка наружу отклоняется.
+    #[cfg(unix)]
+    {
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), &link).unwrap();
+        let result = call(
+            &client,
+            "upload_file_part",
+            json!({"session_id": "s-1", "part_number": 1, "file": display(&link)}),
+        )
+        .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text(&result).contains("outside the allowed directories"),
+            "{}",
+            text(&result)
+        );
+        let dir_link = root.join("out");
+        std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+        let result = call(
+            &client,
+            "download_attachment",
+            json!({"idx": 42, "file_id": 7, "save_to": display(&dir_link.join("x.pdf"))}),
+        )
+        .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text(&result).contains("outside the allowed directories"),
+            "{}",
+            text(&result)
+        );
+    }
+
+    // Скачивание: файл сохраняется, в ответе путь и размер.
+    let target = root.join("file.pdf");
+    let result = call(
+        &client,
+        "download_attachment",
+        json!({"idx": 42, "file_id": 7, "save_to": display(&target)}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7 content");
+    let saved: Value = serde_json::from_str(&text(&result)).unwrap();
+    assert_eq!(saved["saved_to"], display(&target));
+    assert_eq!(saved["bytes"], 16);
+
+    // Существующий файл не перезаписывается.
+    let result = call(
+        &client,
+        "download_attachment",
+        json!({"idx": 42, "file_id": 7, "save_to": display(&target)}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        text(&result).contains("already exists"),
+        "{}",
+        text(&result)
+    );
+
+    // `api_request` скачивает тоже только в `save_to`.
+    let result = call(
+        &client,
+        API_REQUEST_TOOL,
+        json!({"method": "GET", "path": "/v1/pages/42/attachments/7/download"}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        text(&result).contains("pass `save_to`"),
+        "{}",
+        text(&result)
+    );
+    let second = root.join("second.pdf");
+    let result = call(
+        &client,
+        API_REQUEST_TOOL,
+        json!({"method": "GET", "path": "/v1/pages/42/attachments/7/download", "save_to": display(&second)}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(false), "{}", text(&result));
+    assert!(second.exists());
+
+    client.cancel().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_server_has_no_file_tools() {
+    let api = MockServer::start().await;
+    let server = WikiServer::with_token_source(
+        client(&api),
+        ServerOptions {
+            local_machine: false,
+            ..options(AccessLevel::Write, None)
+        },
+        // Политика игнорируется: удалённый сервер с файлами не работает.
+        FilePolicy::new(&[std::env::temp_dir()]).unwrap(),
+        wiki_mcp_core::TokenSource::Client,
+    )
+    .unwrap();
+    assert!(server.files().is_disabled());
+    assert!(server.registry().get("upload_file_part").is_none());
+    let result = server
+        .call(
+            "download_attachment",
+            args(json!({"idx": 1, "file_id": 2, "save_to": "x.pdf"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert!(text(&result).contains("HTTP mode"), "{}", text(&result));
 }

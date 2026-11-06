@@ -10,7 +10,10 @@
 //! - требуемый уровень доступа определяется сопоставлением с операциями ([`crate::routes`]),
 //!   а без совпадения — по методу; выше `max_access` запрос отклоняется до отправки;
 //! - тело — только JSON: операции с сырым телом из файла (загрузка части файла) вызываются
-//!   своим инструментом; операции, которые возвращают файл, пока не поддерживаются.
+//!   своим инструментом;
+//! - `save_to` принимается только для операций с двоичным ответом (скачивание вложений), для
+//!   них он обязателен и проходит [`FilePolicy`]. JSON-ответ в файл не сохраняется: там
+//!   вырезание учётных данных не сработало бы.
 
 use std::sync::Arc;
 
@@ -20,13 +23,15 @@ use wiki_api::executor::{ApiRequest, RequestBody, validate_relative_path};
 use wiki_api::spec::{AccessLevel, BodyKind, HttpMethod, OperationDef, ResponseKind};
 
 use crate::error::ToolError;
+use crate::files::{FilePolicy, LOCAL_FILES_DISABLED};
 use crate::registry::{access_flag, access_name};
+use crate::request::{SAVE_TO_ARG, save_to_path};
 use crate::routes::{AccessDecision, default_access, required_access};
 
 /// Имя инструмента.
 pub const API_REQUEST_TOOL: &str = "api_request";
 
-const ARGUMENTS: &[&str] = &["method", "path", "query", "body"];
+const ARGUMENTS: &[&str] = &["method", "path", "query", "body", SAVE_TO_ARG];
 
 const METHODS: [HttpMethod; 5] = [
     HttpMethod::Get,
@@ -46,10 +51,9 @@ pub struct PreparedRequest {
 }
 
 /// Описание инструмента; аннотации соответствуют максимальному уровню доступа сервера.
-pub fn api_request_tool(max_access: AccessLevel) -> Tool {
-    let schema = json!({
-        "type": "object",
-        "properties": {
+/// Без локальных файлов (`local_files == false`, HTTP-режим) аргумента `save_to` в схеме нет.
+pub fn api_request_tool(max_access: AccessLevel, local_files: bool) -> Tool {
+    let mut properties = json!({
             "method": {
                 "type": "string",
                 "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -77,7 +81,23 @@ pub fn api_request_tool(max_access: AccessLevel) -> Tool {
                 "description": "JSON request body (any JSON value), sent as application/json. \
                     Not allowed with GET."
             }
-        },
+    });
+    if local_files && let Value::Object(map) = &mut properties {
+        map.insert(
+            SAVE_TO_ARG.to_owned(),
+            json!({
+                "type": "string",
+                "description": "Required for file downloads (operations that return a file, \
+                    such as attachment content), not allowed otherwise: path of a new local \
+                    file to save the content to (absolute, or relative to the server's working \
+                    directory) inside the directories allowed by the server. Existing files are \
+                    never overwritten."
+            }),
+        );
+    }
+    let schema = json!({
+        "type": "object",
+        "properties": properties,
         "required": ["method", "path"],
         "additionalProperties": false
     });
@@ -127,18 +147,28 @@ pub fn api_request_tool(max_access: AccessLevel) -> Tool {
     tool
 }
 
-/// Проверяет аргументы и уровень доступа и собирает запрос.
-pub fn prepare(args: &JsonObject, max_access: AccessLevel) -> Result<PreparedRequest, ToolError> {
+/// Проверяет аргументы, уровень доступа и файлы и собирает запрос.
+pub fn prepare(
+    args: &JsonObject,
+    max_access: AccessLevel,
+    files: &FilePolicy,
+) -> Result<PreparedRequest, ToolError> {
     let present = |name: &str| args.get(name).is_some_and(|value| !value.is_null());
     reject_unknown(args)?;
+    if files.is_disabled() && present(SAVE_TO_ARG) {
+        return Err(ToolError::new(format!(
+            "argument `{SAVE_TO_ARG}`: {LOCAL_FILES_DISABLED}"
+        )));
+    }
 
     let method = parse_method(args.get("method"))?;
     let path = parse_path(args.get("path"))?;
 
-    // Уровень доступа проверяется раньше всего остального.
+    // Уровень доступа проверяется раньше всего остального: в отказе не раскрываются
+    // подробности о локальных файлах.
     let decision = required_access(method, &path);
     check_access(method, &path, &decision, max_access)?;
-    check_bodies(method, &path, &decision)?;
+    check_bodies(method, &path, &decision, present(SAVE_TO_ARG), files)?;
 
     if method == HttpMethod::Get && present("body") {
         return Err(ToolError::new(
@@ -151,6 +181,11 @@ pub fn prepare(args: &JsonObject, max_access: AccessLevel) -> Result<PreparedReq
         None => RequestBody::Empty,
     };
 
+    let save_to = match args.get(SAVE_TO_ARG).filter(|value| !value.is_null()) {
+        Some(value) => Some(save_to_path(value, files)?),
+        None => None,
+    };
+
     Ok(PreparedRequest {
         operation: decision.operation(),
         access: decision.required,
@@ -159,17 +194,19 @@ pub fn prepare(args: &JsonObject, max_access: AccessLevel) -> Result<PreparedReq
             path,
             query,
             body,
-            save_to: None,
+            save_to,
         },
     })
 }
 
-/// Операции с файлами — только через свои инструменты: тело `api_request` — JSON, а
-/// двоичный ответ пришлось бы сохранять в файл.
+/// Файлы и `api_request`: тело — только JSON (сырое тело из файла — у своего инструмента),
+/// двоичный ответ сохраняется только в `save_to`, а `save_to` бывает только у двоичного ответа.
 fn check_bodies(
     method: HttpMethod,
     path: &str,
     decision: &AccessDecision,
+    save_to: bool,
+    files: &FilePolicy,
 ) -> Result<(), ToolError> {
     if let Some(op) = decision
         .matches
@@ -184,20 +221,32 @@ fn check_bodies(
             op.tool_name
         )));
     }
-    if let Some(op) = decision
+    let download = decision
         .matches
         .iter()
         .map(|m| m.op)
-        .find(|op| op.response == ResponseKind::Binary)
-    {
-        return Err(ToolError::new(format!(
-            "{} {path} returns a file (`{}`), and file downloads are not supported on this \
-             server yet. Ask the user to download the file in Wiki",
+        .find(|op| op.response == ResponseKind::Binary);
+    match download {
+        Some(op) if files.is_disabled() => Err(ToolError::new(format!(
+            "{} {path} returns a file (`{}`), and {LOCAL_FILES_DISABLED}. Ask the user to \
+             download the file in Wiki",
             method.as_str(),
             op.tool_name
-        )));
+        ))),
+        Some(op) if !save_to => Err(ToolError::new(format!(
+            "{} {path} returns a file (`{}`): pass `{SAVE_TO_ARG}` with a path of a new local \
+             file to save it to",
+            method.as_str(),
+            op.tool_name
+        ))),
+        None if save_to => Err(ToolError::new(format!(
+            "`{SAVE_TO_ARG}` is only for file downloads, and {} {path} matches no API operation \
+             that returns a file. Call it without `{SAVE_TO_ARG}`: the JSON response is \
+             returned in the result",
+            method.as_str()
+        ))),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Уровень доступа запроса против уровня сервера.
@@ -361,8 +410,13 @@ mod tests {
         }
     }
 
+    /// Политика без разрешённых каталогов: любой локальный путь отклоняется.
+    fn policy() -> FilePolicy {
+        FilePolicy::new(&[]).unwrap()
+    }
+
     fn prep(value: Value, max_access: AccessLevel) -> Result<PreparedRequest, ToolError> {
-        prepare(&args(value), max_access)
+        prepare(&args(value), max_access, &policy())
     }
 
     fn err(value: Value, max_access: AccessLevel) -> String {
@@ -589,6 +643,7 @@ mod tests {
         );
         assert!(message.contains("returns a file"), "{message}");
         assert!(message.contains("`download_attachment`"), "{message}");
+        assert!(message.contains("pass `save_to`"), "{message}");
         // Уровень доступа проверяется раньше: отказ называет флаг.
         let message = err(
             json!({"method": "PUT", "path": "/v1/upload_sessions/s1/upload_part"}),
@@ -598,18 +653,118 @@ mod tests {
     }
 
     #[test]
+    fn save_to_only_for_downloads_inside_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let files = FilePolicy::new(std::slice::from_ref(&root)).unwrap();
+        let target = root.join("file.pdf");
+        let prepared = prepare(
+            &args(json!({
+                "method": "GET",
+                "path": "/v1/pages/42/attachments/7/download",
+                "save_to": target.display().to_string()
+            })),
+            AccessLevel::Read,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.operation.map(|op| op.tool_name),
+            Some("download_attachment")
+        );
+        assert_eq!(prepared.request.save_to, Some(target.clone()));
+
+        // JSON-ответ в файл не сохраняется.
+        let message = prepare(
+            &args(json!({
+                "method": "GET",
+                "path": "/v1/pages/42",
+                "save_to": root.join("page.json").display().to_string()
+            })),
+            AccessLevel::Read,
+            &files,
+        )
+        .unwrap_err();
+        assert!(
+            message.message().contains("only for file downloads"),
+            "{message}"
+        );
+
+        // Вне разрешённых каталогов и поверх существующего файла — отказ.
+        let other = tempfile::tempdir().unwrap();
+        let message = prepare(
+            &args(json!({
+                "method": "GET",
+                "path": "/v1/pages/42/attachments/7/download",
+                "save_to": other.path().join("x.pdf").display().to_string()
+            })),
+            AccessLevel::Read,
+            &files,
+        )
+        .unwrap_err();
+        assert!(
+            message
+                .message()
+                .contains("outside the allowed directories"),
+            "{message}"
+        );
+        std::fs::write(&target, b"old").unwrap();
+        let message = prepare(
+            &args(json!({
+                "method": "GET",
+                "path": "/v1/pages/42/attachments/7/download",
+                "save_to": target.display().to_string()
+            })),
+            AccessLevel::Read,
+            &files,
+        )
+        .unwrap_err();
+        assert!(message.message().contains("already exists"), "{message}");
+    }
+
+    #[test]
+    fn save_to_is_rejected_without_local_files() {
+        let files = FilePolicy::disabled();
+        let message = prepare(
+            &args(json!({
+                "method": "GET",
+                "path": "/v1/pages/42/attachments/7/download",
+                "save_to": "a.pdf"
+            })),
+            AccessLevel::Read,
+            &files,
+        )
+        .unwrap_err();
+        assert!(message.message().contains("HTTP mode"), "{message}");
+        let message = prepare(
+            &args(json!({"method": "GET", "path": "/v1/pages/42/attachments/7/download"})),
+            AccessLevel::Read,
+            &files,
+        )
+        .unwrap_err();
+        assert!(message.message().contains("HTTP mode"), "{message}");
+        let schema =
+            serde_json::to_string(&api_request_tool(AccessLevel::Read, false).input_schema)
+                .unwrap();
+        assert!(!schema.contains(SAVE_TO_ARG), "{schema}");
+        let schema =
+            serde_json::to_string(&api_request_tool(AccessLevel::Read, true).input_schema).unwrap();
+        assert!(schema.contains(SAVE_TO_ARG), "{schema}");
+    }
+
+    #[test]
     fn tool_annotations_follow_max_access() {
-        let read = api_request_tool(AccessLevel::Read);
+        let read = api_request_tool(AccessLevel::Read, true);
         let a = read.annotations.as_ref().unwrap();
         assert_eq!(a.read_only_hint, Some(true));
         assert_eq!(a.destructive_hint, None);
-        let write = api_request_tool(AccessLevel::Write);
+        let write = api_request_tool(AccessLevel::Write, true);
         let a = write.annotations.as_ref().unwrap();
         assert_eq!(
             (a.read_only_hint, a.destructive_hint),
             (Some(false), Some(false))
         );
-        let all = api_request_tool(AccessLevel::Destructive);
+        let all = api_request_tool(AccessLevel::Destructive, true);
         let a = all.annotations.as_ref().unwrap();
         assert_eq!(
             (a.read_only_hint, a.destructive_hint),

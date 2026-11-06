@@ -27,6 +27,8 @@ use crate::ServerOptions;
 use crate::api_request::prepare;
 use crate::api_search::search;
 use crate::error::ToolError;
+use crate::files::FilePolicy;
+use crate::redact::{redact_api_error, redact_message, redact_response};
 use crate::registry::{ToolKind, ToolRegistry, access_name};
 use crate::request::build_request;
 use crate::response::{failure, response_text, success};
@@ -81,6 +83,7 @@ struct Inner {
     client: ApiClient,
     tokens: TokenSource,
     options: ServerOptions,
+    files: FilePolicy,
     registry: ToolRegistry,
     instructions: String,
 }
@@ -88,23 +91,38 @@ struct Inner {
 impl WikiServer {
     /// Создаёт сервер с токеном клиента API ([`TokenSource::Client`]).
     /// Ошибка — неизвестный набор инструментов в `options.toolsets`.
-    pub fn new(client: ApiClient, options: ServerOptions) -> Result<Self, String> {
-        Self::with_token_source(client, options, TokenSource::Client)
+    pub fn new(
+        client: ApiClient,
+        options: ServerOptions,
+        files: FilePolicy,
+    ) -> Result<Self, String> {
+        Self::with_token_source(client, options, files, TokenSource::Client)
     }
 
     /// Создаёт сервер с заданным источником токена.
+    ///
+    /// Без [`ServerOptions::local_machine`] политика файлов принудительно
+    /// [`FilePolicy::disabled`], какой бы ни передали: удалённый сервер не работает с файлами
+    /// своей машины от имени агента.
     pub fn with_token_source(
         client: ApiClient,
         options: ServerOptions,
+        files: FilePolicy,
         tokens: TokenSource,
     ) -> Result<Self, String> {
+        let files = if options.local_machine {
+            files
+        } else {
+            FilePolicy::disabled()
+        };
         let registry = ToolRegistry::new(&options)?;
-        let instructions = server_instructions(&options, &registry);
+        let instructions = server_instructions(&options, &registry, &files);
         Ok(Self {
             inner: Arc::new(Inner {
                 client,
                 tokens,
                 options,
+                files,
                 registry,
                 instructions,
             }),
@@ -122,6 +140,11 @@ impl WikiServer {
 
     pub fn options(&self) -> &ServerOptions {
         &self.inner.options
+    }
+
+    /// Политика локальных файлов сервера.
+    pub fn files(&self) -> &FilePolicy {
+        &self.inner.files
     }
 
     /// Вызов инструмента без транспорта. Ошибки возвращаются как `isError: true`;
@@ -167,10 +190,14 @@ impl WikiServer {
             ToolKind::ApiSearch => Err(ToolError::new("`api_search` is handled above")),
         };
         // Защита в глубину: токен не попадает в ответ агенту, даже если API его отразил.
+        // Тексты ошибок, кроме ответа Wiki (его обработал `execute`), проходят ещё и проверку
+        // значений по форме: в них бывают пути и детали соединения.
         Ok(match result {
             Ok(text) => success(client.scrub_token(text)),
             Err(err) => {
-                let err = ToolError::new(client.scrub_token(err.message().to_owned()));
+                let err = ToolError::new(redact_message(
+                    &client.scrub_token(err.message().to_owned()),
+                ));
                 tracing::debug!(tool = name, error = %err, "инструмент завершился ошибкой");
                 failure(&err)
             }
@@ -210,7 +237,7 @@ impl WikiServer {
         op: &'static OperationDef,
         args: JsonObject,
     ) -> Result<String, ToolError> {
-        let request = build_request(op, &args)?;
+        let request = build_request(op, &args, &self.inner.files)?;
         tracing::debug!(tool = op.tool_name, path = %request.path, "вызов операции Wiki API");
         execute(client, request).await
     }
@@ -220,7 +247,8 @@ impl WikiServer {
         client: &ApiClient,
         args: JsonObject,
     ) -> Result<String, ToolError> {
-        let prepared = prepare(&args, self.inner.options.max_access)?;
+        let inner = &self.inner;
+        let prepared = prepare(&args, inner.options.max_access, &inner.files)?;
         tracing::debug!(
             method = prepared.request.method.as_str(),
             path = %prepared.request.path,
@@ -234,10 +262,25 @@ impl WikiServer {
 
 /// Выполняет запрос и превращает ответ в текст для агента.
 ///
-/// Единая точка постобработки ответа для всех инструментов.
+/// Единая точка постобработки ответа для всех инструментов: вырезание учётных данных
+/// ([`redact_response`], в ошибках — [`redact_api_error`]), затем текст с пометкой о замене.
 async fn execute(client: &ApiClient, request: ApiRequest) -> Result<String, ToolError> {
-    let response = client.execute(request).await.map_err(ToolError::from)?;
-    Ok(response_text(&response))
+    let mut response = client.execute(request).await.map_err(|err| {
+        let (err, redactions) = redact_api_error(err);
+        let mut message = ToolError::from(err).message().to_owned();
+        if let Some(note) = redactions.note() {
+            message.push_str("\n\n");
+            message.push_str(&note);
+        }
+        ToolError::new(message)
+    })?;
+    let redactions = redact_response(&mut response);
+    let mut text = response_text(&response);
+    if let Some(note) = redactions.note() {
+        text.push_str("\n\n");
+        text.push_str(&note);
+    }
+    Ok(text)
 }
 
 impl ServerHandler for WikiServer {
@@ -277,7 +320,11 @@ impl ServerHandler for WikiServer {
 }
 
 /// Инструкции сервера для агента (поле `instructions` в `initialize`).
-pub fn server_instructions(options: &ServerOptions, registry: &ToolRegistry) -> String {
+pub fn server_instructions(
+    options: &ServerOptions,
+    registry: &ToolRegistry,
+    files: &FilePolicy,
+) -> String {
     let access = match options.max_access {
         AccessLevel::Read => {
             "This server is read-only: only tools that read data are available. Tools that \
@@ -317,6 +364,24 @@ pub fn server_instructions(options: &ServerOptions, registry: &ToolRegistry) -> 
          the user to check the organization header there."
             .to_owned()
     };
+    let files_line = if options.local_machine {
+        format!(
+            "- Local files: file arguments (`file` of `upload_file_part`, `save_to` of the \
+             `download_attachment*` tools and of `api_request`) take a path (absolute, or \
+             relative to the server's working directory) inside the allowed directories: \
+             {roots}. Other paths and symbolic links leading outside are rejected; the user can \
+             allow more with --allow-path. Downloads never overwrite existing files. To attach \
+             a file to a page: `create_upload_session` (file name and size), `upload_file_part` \
+             for each part (the whole file as part 1 if it is at most 16 MiB, otherwise parts \
+             of 5-16 MiB), `finish_upload_session`, then `attach_uploaded_files`.\n",
+            roots = files.describe_roots(),
+        )
+    } else {
+        "- Remote server: this server runs on another machine (HTTP mode) and cannot read or \
+         write files on your machine, so there are no upload or download tools. Ask the user \
+         to attach or download files in Wiki.\n"
+            .to_owned()
+    };
     format!(
         "Yandex Wiki MCP server ({level} access). Every tool calls one Wiki Public API \
          operation and returns its JSON response. Enabled toolsets: {toolsets}; tools of other \
@@ -346,8 +411,18 @@ pub fn server_instructions(options: &ServerOptions, registry: &ToolRegistry) -> 
          a smaller `page_size`, stricter filters).\n\
          - Reference: tool descriptions end with a link to the Wiki API reference when there \
          is one; read it when the arguments or the request body are unclear.\n\
+         {files_line}\
          - Secrets: {token} Never ask the user to paste tokens, passwords or other secrets \
-         into the conversation.",
+         into the conversation. Values that look like credentials are replaced with \
+         \"[redacted]\" in every response, including errors, and a note says when that \
+         happened: fields named like passwords, tokens or keys, and token-, key- or \
+         password-shaped values inside any text, including page content and grid cells \
+         (OAuth and IAM tokens, `Authorization` values, private keys, passwords in URLs). Do \
+         not try to recover hidden values.\n\
+         - Personal data: responses contain personal data of Wiki users (names, logins, \
+         comments, page texts). Use it only for the current task: do not copy it into logs, \
+         commits, code, test fixtures, other pages or other systems unless the user asks for \
+         exactly that.",
         level = access_name(options.max_access),
         toolsets = registry.enabled_toolsets().join(", "),
     )
@@ -359,7 +434,12 @@ mod tests {
 
     fn instructions(options: &ServerOptions) -> String {
         let registry = ToolRegistry::new(options).unwrap();
-        server_instructions(options, &registry)
+        let files = if options.local_machine {
+            FilePolicy::new(&[]).unwrap()
+        } else {
+            FilePolicy::disabled()
+        };
+        server_instructions(options, &registry, &files)
     }
 
     #[test]
@@ -380,6 +460,13 @@ mod tests {
         assert!(read.contains("never passed in tool arguments"), "{read}");
         assert!(
             read.contains("Never ask the user to paste tokens"),
+            "{read}"
+        );
+        assert!(read.contains("allowed directories: none"), "{read}");
+        assert!(read.contains("`create_upload_session`"), "{read}");
+        assert!(read.contains("[redacted]"), "{read}");
+        assert!(
+            read.contains("Personal data") && read.contains("commits"),
             "{read}"
         );
 
@@ -408,7 +495,10 @@ mod tests {
             profile: Some("codex".into()),
             ..ServerOptions::default()
         });
-        assert!(!text.contains("auth login"), "{text}");
+        for absent in ["auth login", "--allow-path", "allowed directories"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
+        assert!(text.contains("HTTP mode"), "{text}");
         assert!(text.contains("`Authorization`"), "{text}");
     }
 }

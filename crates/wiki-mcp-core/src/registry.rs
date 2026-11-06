@@ -5,12 +5,12 @@
 //! поэтому не видны в `tools/list` и не вызываются. Для незарегистрированных, но известных
 //! инструментов [`ToolRegistry::unavailable_reason`] объясняет, какой флаг их включает.
 //!
-//! Операции с локальными файлами (сырое тело из файла — загрузка части файла, двоичный
-//! ответ — скачивание вложений) пока не регистрируются: для них нужна политика доступа
-//! к файлам.
+//! Без [`ServerOptions::local_machine`] (HTTP-режим) не регистрируются операции с локальными
+//! файлами: сырое тело из файла (загрузка части файла) и двоичный ответ (скачивание вложений).
 //!
-//! Схема аргументов инструмента — `input_schema` операции без изменений, описание —
-//! [`OperationDef::tool_description`] и уровень доступа.
+//! Схема аргументов инструмента — `input_schema` операции; у операций с двоичным ответом
+//! добавляется обязательный аргумент `save_to` (куда сохранить файл). Описание —
+//! [`OperationDef::tool_description`], пояснения про файлы и уровень доступа.
 //!
 //! Встроенные инструменты [`crate::API_REQUEST_TOOL`] и [`crate::API_SEARCH_TOOL`] регистрируются всегда:
 //! первый сам проверяет уровень доступа каждого запроса, второй только читает таблицу операций.
@@ -19,11 +19,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
-use wiki_api::spec::{AccessLevel, HttpMethod, OperationDef, ParamType, ResponseKind, operations};
+use serde_json::{Value, json};
+use wiki_api::spec::{AccessLevel, HttpMethod, OperationDef, ParamType, operations};
 
 use crate::ServerOptions;
 use crate::api_request::api_request_tool;
 use crate::api_search::api_search_tool;
+use crate::request::{SAVE_TO_ARG, takes_save_to};
 use crate::toolsets::effective_toolsets;
 
 /// Что выполняет инструмент.
@@ -54,12 +56,14 @@ pub struct ToolRegistry {
     /// Включённые наборы (slug).
     toolsets: Vec<String>,
     max_access: AccessLevel,
+    /// Инструменты могут работать с локальными файлами ([`ServerOptions::local_machine`]).
+    local_files: bool,
 }
 
 /// Работает ли инструмент операции с локальными файлами: сырое тело из файла или
 /// сохранение двоичного ответа.
 pub fn uses_local_files(op: &OperationDef) -> bool {
-    op.response == ResponseKind::Binary
+    takes_save_to(op)
         || op
             .params
             .iter()
@@ -79,6 +83,7 @@ impl ToolRegistry {
             index: HashMap::new(),
             toolsets: effective_toolsets(selected.as_deref()),
             max_access: options.max_access,
+            local_files: options.local_machine,
         };
         for op in operations() {
             if registry.operation_enabled(op) {
@@ -91,7 +96,7 @@ impl ToolRegistry {
             }
         }
         registry.push(RegisteredTool {
-            tool: api_request_tool(options.max_access),
+            tool: api_request_tool(options.max_access, options.local_machine),
             kind: ToolKind::ApiRequest,
             access: options.max_access,
         })?;
@@ -106,7 +111,7 @@ impl ToolRegistry {
     fn operation_enabled(&self, op: &OperationDef) -> bool {
         self.max_access.allows(op.access)
             && self.toolset_enabled(op.toolset)
-            && !uses_local_files(op)
+            && (self.local_files || !uses_local_files(op))
     }
 
     /// Включён ли набор `slug`.
@@ -117,6 +122,11 @@ impl ToolRegistry {
     /// Включённые наборы (slug).
     pub fn enabled_toolsets(&self) -> &[String] {
         &self.toolsets
+    }
+
+    /// Могут ли инструменты работать с локальными файлами (см. [`ServerOptions::local_machine`]).
+    pub fn local_files(&self) -> bool {
+        self.local_files
     }
 
     /// Максимальный уровень доступа сервера.
@@ -164,11 +174,12 @@ impl ToolRegistry {
             return None;
         }
         let op = wiki_api::spec::find(name)?;
-        if uses_local_files(op) {
+        if !self.local_files && uses_local_files(op) {
             return Some(format!(
-                "tool `{name}` is not available on this server: it reads or writes a local \
-                 file, and local files are not supported yet. Ask the user to upload or \
-                 download the file in Wiki"
+                "tool `{name}` is not available on this server: it reads or writes a local file, \
+                 and this server runs on another machine (HTTP mode) and cannot access the \
+                 agent's files. Ask the user to upload or download the file in Wiki, or to use \
+                 a local (stdio) `wiki-mcp serve`"
             ));
         }
         if !self.max_access.allows(op.access) {
@@ -194,13 +205,30 @@ impl ToolRegistry {
 
 /// Описание MCP-инструмента для операции.
 ///
-/// Схема — `input_schema` операции, описание — [`OperationDef::tool_description`]
-/// (`summary`, `description`, ссылка на справочник) и уровень доступа.
+/// Схема — `input_schema` операции (у операций с двоичным ответом — плюс `save_to`),
+/// описание — [`OperationDef::tool_description`] (`summary`, `description`, ссылка на
+/// справочник), пояснения про локальные файлы и уровень доступа.
 pub fn operation_tool(op: &'static OperationDef) -> Result<Tool, String> {
-    let schema: JsonObject = serde_json::from_str(op.input_schema)
+    let mut schema: JsonObject = serde_json::from_str(op.input_schema)
         .map_err(|err| format!("{}: invalid input schema: {err}", op.tool_name))?;
+    if takes_save_to(op) {
+        add_save_to(op, &mut schema)?;
+    }
 
     let mut description = op.tool_description();
+    if op.params.iter().any(|p| p.value_type == ParamType::File) {
+        description.push_str(
+            "\n\nFile arguments take a path to a local file (absolute, or relative to the \
+             server's working directory) inside the directories allowed by the server (see the \
+             server instructions).",
+        );
+    }
+    if takes_save_to(op) {
+        description.push_str(
+            "\n\nThe response is a file: it is saved to `save_to` (a new file inside the \
+             allowed directories) and the result reports its path and size.",
+        );
+    }
     if !description.is_empty() {
         description.push_str("\n\n");
     }
@@ -247,6 +275,40 @@ fn annotations(op: &OperationDef) -> ToolAnnotations {
     }
 }
 
+/// Добавляет обязательный аргумент `save_to` в схему операции с двоичным ответом.
+fn add_save_to(op: &OperationDef, schema: &mut JsonObject) -> Result<(), String> {
+    let properties = schema
+        .entry("properties")
+        .or_insert_with(|| Value::Object(JsonObject::new()));
+    let Value::Object(properties) = properties else {
+        return Err(format!("{}: `properties` is not an object", op.tool_name));
+    };
+    if properties.contains_key(SAVE_TO_ARG) {
+        return Err(format!(
+            "{}: parameter `{SAVE_TO_ARG}` clashes with the file download argument",
+            op.tool_name
+        ));
+    }
+    properties.insert(
+        SAVE_TO_ARG.to_owned(),
+        json!({
+            "type": "string",
+            "description": "Path of a new local file to save the downloaded content to \
+                (absolute, or relative to the server's working directory). The directory must \
+                exist and be inside the directories allowed by the server; existing files are \
+                never overwritten."
+        }),
+    );
+    let required = schema
+        .entry("required")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Value::Array(required) = required else {
+        return Err(format!("{}: `required` is not an array", op.tool_name));
+    };
+    required.push(Value::String(SAVE_TO_ARG.to_owned()));
+    Ok(())
+}
+
 fn access_verb(access: AccessLevel) -> &'static str {
     match access {
         AccessLevel::Read => "reads",
@@ -275,7 +337,6 @@ pub fn access_flag(access: AccessLevel) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
     use wiki_api::spec::toolsets;
 
     use super::*;
@@ -301,9 +362,7 @@ mod tests {
     fn expected(access: AccessLevel, toolsets: &[&str]) -> usize {
         operations()
             .iter()
-            .filter(|op| {
-                access.allows(op.access) && toolsets.contains(&op.toolset) && !uses_local_files(op)
-            })
+            .filter(|op| access.allows(op.access) && toolsets.contains(&op.toolset))
             .count()
             + BUILTIN
     }
@@ -319,7 +378,14 @@ mod tests {
             let tool = operation_tool(op).unwrap();
             assert_eq!(tool.name, op.tool_name);
             let expected: Value = serde_json::from_str(op.input_schema).unwrap();
-            let actual = Value::Object((*tool.input_schema).clone());
+            let mut actual = Value::Object((*tool.input_schema).clone());
+            if takes_save_to(op) {
+                // Единственное отличие от спецификации — аргумент `save_to`.
+                let props = actual["properties"].as_object_mut().unwrap();
+                assert!(props.remove(SAVE_TO_ARG).is_some(), "{}", op.tool_name);
+                let required = actual["required"].as_array_mut().unwrap();
+                assert_eq!(required.pop(), Some(json!(SAVE_TO_ARG)), "{}", op.tool_name);
+            }
             assert_eq!(actual, expected, "{}", op.tool_name);
             assert_eq!(actual["type"], "object", "{}", op.tool_name);
             assert_eq!(actual["additionalProperties"], false, "{}", op.tool_name);
@@ -492,8 +558,32 @@ mod tests {
     }
 
     #[test]
-    fn file_tools_are_not_registered_yet() {
-        let all = ToolRegistry::new(&options(AccessLevel::Destructive, all())).unwrap();
+    fn file_tools_describe_local_files() {
+        let upload = operation_tool(wiki_api::spec::find("upload_file_part").unwrap()).unwrap();
+        let description = upload.description.as_deref().unwrap();
+        assert!(
+            description.contains("File arguments take a path"),
+            "{description}"
+        );
+        assert!(upload.input_schema["properties"].get(SAVE_TO_ARG).is_none());
+        let download =
+            operation_tool(wiki_api::spec::find("download_attachment").unwrap()).unwrap();
+        let description = download.description.as_deref().unwrap();
+        assert!(description.contains("saved to `save_to`"), "{description}");
+        assert_eq!(
+            download.input_schema["properties"][SAVE_TO_ARG]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn remote_server_has_no_local_file_tools() {
+        let remote = ToolRegistry::new(&ServerOptions {
+            local_machine: false,
+            ..options(AccessLevel::Destructive, all())
+        })
+        .unwrap();
+        assert!(!remote.local_files());
         let file_tools: Vec<&str> = operations()
             .iter()
             .filter(|op| uses_local_files(op))
@@ -507,10 +597,30 @@ mod tests {
         ] {
             assert!(file_tools.contains(&name), "{name}");
         }
+        assert_eq!(file_tools.len(), 4, "{file_tools:?}");
         for name in &file_tools {
-            assert!(all.get(name).is_none(), "{name}");
-            let reason = all.unavailable_reason(name).unwrap();
-            assert!(reason.contains("local file"), "{reason}");
+            assert!(remote.get(name).is_none(), "{name}");
+            let reason = remote.unavailable_reason(name).unwrap();
+            assert!(reason.contains("HTTP mode"), "{reason}");
         }
+        assert_eq!(
+            remote.len(),
+            operations().len() - file_tools.len() + BUILTIN
+        );
+        for tool in remote.iter() {
+            let description = tool.tool.description.as_deref().unwrap_or_default();
+            assert!(!description.contains("local file"), "{}", tool.tool.name);
+            assert!(
+                tool.tool.input_schema["properties"]
+                    .get(SAVE_TO_ARG)
+                    .is_none(),
+                "{}",
+                tool.tool.name
+            );
+        }
+
+        let local = ToolRegistry::new(&options(AccessLevel::Destructive, all())).unwrap();
+        assert!(local.local_files());
+        assert!(file_tools.iter().all(|name| local.get(name).is_some()));
     }
 }

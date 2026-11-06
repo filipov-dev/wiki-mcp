@@ -8,6 +8,8 @@
 //! - [`routes`] — сопоставление метода и пути с операциями (уровень доступа `api_request`);
 //! - [`request`] — сборка запроса к API из аргументов инструмента;
 //! - [`response`] — представление ответа API в результате инструмента;
+//! - [`redact`] — вырезание значений, похожих на учётные данные, из ответов и ошибок;
+//! - [`files`] — политика доступа к локальным файлам (загрузка и скачивание);
 //! - [`error`] — ошибки вызова с текстом для агента;
 //! - [`toolsets`] — наборы инструментов (`--toolsets`) и наборы по умолчанию.
 //!
@@ -18,6 +20,8 @@
 pub mod api_request;
 pub mod api_search;
 pub mod error;
+pub mod files;
+pub mod redact;
 pub mod registry;
 pub mod request;
 pub mod response;
@@ -28,6 +32,7 @@ pub mod toolsets;
 pub use api_request::API_REQUEST_TOOL;
 pub use api_search::API_SEARCH_TOOL;
 pub use error::ToolError;
+pub use files::{FilePolicy, FilePolicyError, LOCAL_FILES_DISABLED};
 pub use registry::{RegisteredTool, ToolKind, ToolRegistry, access_name};
 pub use server::{RequestAuth, RequestCredentialsFn, SERVER_NAME, TokenSource, WikiServer};
 pub use toolsets::{
@@ -49,7 +54,9 @@ pub struct ServerOptions {
     /// Сервер работает на машине агента (stdio).
     ///
     /// `false` — сервер удалённый (HTTP-режим): файлы машины сервера не имеют отношения
-    /// к агенту, а токен приходит с каждым запросом ([`TokenSource::PerRequest`]).
+    /// к агенту, поэтому файловые инструменты не регистрируются и любой путь отклоняется
+    /// ([`FilePolicy::disabled`]), а токен приходит с каждым запросом
+    /// ([`TokenSource::PerRequest`]).
     pub local_machine: bool,
     /// Профиль токена, с которым запущен сервер; подставляется в подсказки инструкций
     /// (`wiki-mcp auth login --profile …`).

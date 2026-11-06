@@ -4,29 +4,48 @@
 //! обязательные проверяются, значения приводятся по [`ParamType`]. Значение `null` считается
 //! непереданным аргументом: некоторые клиенты так передают необязательные параметры.
 //!
-//! Тело запроса — аргумент `body` (JSON). Операции с локальными файлами (сырое тело из файла,
-//! двоичный ответ) не регистрируются, пока у сервера нет политики доступа к файлам.
+//! Тело запроса — аргумент `body` (JSON) или, у загрузки части файла, путь к локальному файлу
+//! (параметр [`ParamType::File`]), содержимое которого исполнитель отправит сырым телом.
+//!
+//! Локальные файлы проходят [`FilePolicy`]: файл для загрузки и файл для сохранения двоичного
+//! ответа (аргумент [`SAVE_TO_ARG`]) должны лежать внутри разрешённых каталогов.
 
 use std::collections::HashMap;
 
 use rmcp::model::JsonObject;
 use serde_json::Value;
 use wiki_api::executor::{ApiRequest, RequestBody, render_path};
-use wiki_api::spec::{OperationDef, ParamDef, ParamLocation, ParamType};
+use wiki_api::spec::{OperationDef, ParamDef, ParamLocation, ParamType, ResponseKind};
 
 use crate::error::ToolError;
+use crate::files::FilePolicy;
+
+/// Аргумент инструментов с двоичным ответом: куда сохранить файл.
+pub const SAVE_TO_ARG: &str = "save_to";
+
+/// Принимает ли инструмент операции аргумент [`SAVE_TO_ARG`].
+pub fn takes_save_to(op: &OperationDef) -> bool {
+    op.response == ResponseKind::Binary
+}
 
 /// Собирает [`ApiRequest`] для операции `op` из аргументов инструмента.
-pub fn build_request(op: &OperationDef, args: &JsonObject) -> Result<ApiRequest, ToolError> {
+pub fn build_request(
+    op: &OperationDef,
+    args: &JsonObject,
+    files: &FilePolicy,
+) -> Result<ApiRequest, ToolError> {
     let present = |name: &str| args.get(name).is_some_and(|value| !value.is_null());
 
     reject_unknown(op, args)?;
-    let missing: Vec<String> = op
+    let mut missing: Vec<String> = op
         .params
         .iter()
         .filter(|param| param.required && !present(param.name))
         .map(|param| format!("`{}`", param.name))
         .collect();
+    if takes_save_to(op) && !present(SAVE_TO_ARG) {
+        missing.push(format!("`{SAVE_TO_ARG}`"));
+    }
     if !missing.is_empty() {
         return Err(ToolError::new(format!(
             "missing required argument(s): {}",
@@ -52,27 +71,61 @@ pub fn build_request(op: &OperationDef, args: &JsonObject) -> Result<ApiRequest,
                 }
             }
             ParamLocation::Body if param.value_type == ParamType::File => {
-                return Err(ToolError::new(format!(
-                    "argument `{}`: local files are not available on this server",
-                    param.name
-                )));
+                body = RequestBody::File(file_body(param, value, files)?);
             }
             ParamLocation::Body => body = RequestBody::Json(json_body(param, value)?),
         }
     }
 
     let path = render_path(op.path, |name| path_values.get(name).cloned())?;
+    let save_to = match args.get(SAVE_TO_ARG).filter(|value| !value.is_null()) {
+        Some(value) if takes_save_to(op) => Some(save_to_path(value, files)?),
+        _ => None,
+    };
     Ok(ApiRequest {
         method: op.method,
         path,
         query,
         body,
-        save_to: None,
+        save_to,
     })
 }
 
+/// Путь к файлу для сырого тела запроса: существующий обычный файл в разрешённых каталогах.
+fn file_body(
+    param: &ParamDef,
+    value: &Value,
+    files: &FilePolicy,
+) -> Result<std::path::PathBuf, ToolError> {
+    let Value::String(path) = value else {
+        return Err(ToolError::new(format!(
+            "argument `{}` must be a path to a local file, got {}",
+            param.name,
+            kind(value)
+        )));
+    };
+    files
+        .check_read(path)
+        .map_err(|err| ToolError::new(format!("argument `{}`: {err}", param.name)))
+}
+
+/// Путь для сохранения двоичного ответа ([`SAVE_TO_ARG`]): новый файл в разрешённых каталогах.
+pub fn save_to_path(value: &Value, files: &FilePolicy) -> Result<std::path::PathBuf, ToolError> {
+    let Value::String(target) = value else {
+        return Err(ToolError::new(format!(
+            "argument `{SAVE_TO_ARG}` must be a path to a new local file, got {}",
+            kind(value)
+        )));
+    };
+    files
+        .check_write(target)
+        .map_err(|err| ToolError::new(format!("argument `{SAVE_TO_ARG}`: {err}")))
+}
+
 fn reject_unknown(op: &OperationDef, args: &JsonObject) -> Result<(), ToolError> {
-    let allowed = |key: &str| op.params.iter().any(|param| param.name == key);
+    let allowed = |key: &str| {
+        op.params.iter().any(|param| param.name == key) || (takes_save_to(op) && key == SAVE_TO_ARG)
+    };
     let unknown: Vec<String> = args
         .keys()
         .filter(|key| !allowed(key))
@@ -81,11 +134,14 @@ fn reject_unknown(op: &OperationDef, args: &JsonObject) -> Result<(), ToolError>
     if unknown.is_empty() {
         return Ok(());
     }
-    let names: Vec<String> = op
+    let mut names: Vec<String> = op
         .params
         .iter()
         .map(|param| format!("`{}`", param.name))
         .collect();
+    if takes_save_to(op) {
+        names.push(format!("`{SAVE_TO_ARG}`"));
+    }
     let names = if names.is_empty() {
         "none".to_owned()
     } else {
@@ -209,8 +265,13 @@ mod tests {
         }
     }
 
+    /// Политика без разрешённых каталогов: любой локальный путь отклоняется.
+    fn policy() -> FilePolicy {
+        FilePolicy::new(&[]).unwrap()
+    }
+
     fn build(name: &str, value: Value) -> Result<ApiRequest, ToolError> {
-        build_request(op(name), &args(value))
+        build_request(op(name), &args(value), &policy())
     }
 
     /// Первая операция с параметром в `location` типа `value_type`.
@@ -327,6 +388,98 @@ mod tests {
         for bad in [json!("not json"), json!([1]), json!(5)] {
             let err = build("create_page", json!({ "body": bad })).unwrap_err();
             assert!(err.message().contains("must be a JSON object"), "{err}");
+        }
+    }
+
+    #[test]
+    fn file_part_is_read_inside_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let part = root.join("part.bin");
+        std::fs::write(&part, b"bytes").unwrap();
+        let files = FilePolicy::new(std::slice::from_ref(&root)).unwrap();
+        let upload = op("upload_file_part");
+
+        let value =
+            json!({"session_id": "s-1", "part_number": 1, "file": part.display().to_string()});
+        let request = build_request(upload, &args(value), &files).unwrap();
+        assert_eq!(request.method, HttpMethod::Put);
+        assert_eq!(request.path, "/v1/upload_sessions/s-1/upload_part");
+        assert_eq!(request.query, vec![("part_number".into(), "1".into())]);
+        assert!(matches!(&request.body, RequestBody::File(path) if *path == part));
+        assert!(request.save_to.is_none());
+
+        // Вне разрешённых каталогов — отказ до запроса.
+        let value =
+            json!({"session_id": "s-1", "part_number": 1, "file": part.display().to_string()});
+        let err = build_request(upload, &args(value), &policy()).unwrap_err();
+        assert!(err.message().starts_with("argument `file`: "), "{err}");
+        assert!(
+            err.message().contains("outside the allowed directories"),
+            "{err}"
+        );
+        let value = json!({"session_id": "s-1", "part_number": 1, "file": 5});
+        let err = build_request(upload, &args(value), &files).unwrap_err();
+        assert!(err.message().contains("must be a path"), "{err}");
+        // HTTP-режим: локальные файлы выключены.
+        let value =
+            json!({"session_id": "s-1", "part_number": 1, "file": part.display().to_string()});
+        let err = build_request(upload, &args(value), &FilePolicy::disabled()).unwrap_err();
+        assert!(err.message().contains("HTTP mode"), "{err}");
+    }
+
+    #[test]
+    fn binary_response_needs_save_to_inside_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = FilePolicy::new(std::slice::from_ref(&root)).unwrap();
+        let downloads: Vec<&str> = operations()
+            .iter()
+            .filter(|op| takes_save_to(op))
+            .map(|op| op.tool_name)
+            .collect();
+        assert_eq!(
+            downloads,
+            [
+                "download_attachment",
+                "download_attachment_by_url",
+                "download_attachment_preview"
+            ]
+        );
+
+        let download = op("download_attachment");
+        let err =
+            build_request(download, &args(json!({"idx": 1, "file_id": 7})), &policy).unwrap_err();
+        assert_eq!(err.message(), "missing required argument(s): `save_to`");
+
+        let target = root.join("file.pdf");
+        let value = json!({"idx": 1, "file_id": 7, "save_to": target.display().to_string()});
+        let request = build_request(download, &args(value), &policy).unwrap();
+        assert_eq!(request.save_to, Some(target.clone()));
+
+        // Существующий файл не перезаписывается.
+        std::fs::write(&target, b"old").unwrap();
+        let value = json!({"idx": 1, "file_id": 7, "save_to": target.display().to_string()});
+        let err = build_request(download, &args(value), &policy).unwrap_err();
+        assert!(err.message().contains("argument `save_to`"), "{err}");
+        assert!(err.message().contains("already exists"), "{err}");
+
+        // `save_to` есть только у операций с двоичным ответом.
+        let err = build("get_page_by_id", json!({"idx": 1, "save_to": "/tmp/x"})).unwrap_err();
+        assert!(
+            err.message().contains("unknown argument(s) `save_to`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn no_operation_parameter_clashes_with_save_to() {
+        for op in operations() {
+            assert!(
+                op.params.iter().all(|param| param.name != SAVE_TO_ARG),
+                "{}",
+                op.tool_name
+            );
         }
     }
 

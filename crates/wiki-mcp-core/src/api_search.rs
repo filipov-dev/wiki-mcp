@@ -455,10 +455,10 @@ fn insert_availability(entry: &mut Map<String, Value>, op: &OperationDef, regist
     if registered {
         return;
     }
-    if uses_local_files(op) {
+    if !registry.local_files() && uses_local_files(op) {
         entry.insert(
             "note".into(),
-            json!("Not available on this server: it reads or writes a local file, and local files are not supported yet. Ask the user to upload or download the file in Wiki."),
+            json!("Not available on this server: it reads or writes a local file, and this server runs on another machine (HTTP mode). Ask the user to upload or download the file in Wiki, or to use a local (stdio) `wiki-mcp serve`."),
         );
         return;
     }
@@ -745,11 +745,22 @@ mod tests {
     }
 
     #[test]
-    fn file_tools_are_marked() {
+    fn file_tools_are_marked_in_http_mode() {
         let all = registry(AccessLevel::Destructive, Some(&["all"]));
         let result = run(json!({"tool_name": "upload_file_part"}), &all).unwrap();
+        assert_eq!(result["registered"], true);
+
+        let remote = ToolRegistry::new(&ServerOptions {
+            max_access: AccessLevel::Destructive,
+            toolsets: Some(vec!["all".into()]),
+            local_machine: false,
+            profile: None,
+        })
+        .unwrap();
+        let result = run(json!({"tool_name": "upload_file_part"}), &remote).unwrap();
         assert_eq!(result["registered"], false);
-        assert!(result["note"].as_str().unwrap().contains("local file"));
+        assert!(result["note"].as_str().unwrap().contains("HTTP mode"));
+        assert!(result.get("enable_with").is_none());
     }
 
     #[test]
