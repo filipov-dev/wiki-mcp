@@ -1,8 +1,8 @@
 # CI для wiki-mcp-server.
 # PR и push в main: проверки Rust на Linux, статическая сборка под Linux (musl)
-# с запуском в Alpine и Debian slim (stdio и HTTP-режим), проверка install.sh
-# и пробная сборка universal-бинарника на self-hosted macOS-раннере (workflow
-# verify).
+# с запуском в Alpine и Debian slim (stdio и HTTP-режим), проверка install.sh,
+# пробная сборка universal-бинарника на self-hosted macOS-раннере и сборка под
+# Windows (workflow verify).
 # Статическая сборка под aarch64 в verify не идёт: тот же тулчейн и Zig, что
 # у x86_64, запустить бинарник на раннере нельзя, а релиз собирает её сам
 # (release-linux-aarch64).
@@ -10,13 +10,24 @@
 # Все задачи идут на self-hosted раннерах, общих с другими проектами, облачная
 # квота не тратится: Linux — парк [ "self-hosted", "fast" ] (два раннера, по
 # одному слоту на хост, у каждого задания чистое окружение и свой Docker),
-# macOS — [ "self-hosted", "macos" ] (один раннер). Windows-раннер
-# ([ "self-hosted", "windows" ], один) пока не используется. Новой задаче нужен
-# runs_on.
+# macOS — [ "self-hosted", "macos" ] (один раннер), Windows —
+# [ "self-hosted", "windows" ] (один раннер: Windows 11, MSVC Build Tools,
+# Git for Windows; строки script нативных кубов выполняет bash из Git for
+# Windows, поэтому Windows-шаги — вызовы `powershell -File scripts/...ps1`).
+# Новой задаче нужен runs_on.
 #
-# Нагрузка: один прогон verify — две Linux-задачи и одна macOS. Не держите в
-# очереди больше одного прогона: один push на PR, без лишних коммитов слияния.
-# SourceCraft CI читает этот файл только из main.
+# Нагрузка: один прогон verify — две Linux-задачи, одна macOS и одна Windows.
+# Не держите в очереди больше одного прогона: один push на PR, без лишних
+# коммитов слияния. SourceCraft CI читает этот файл только из main.
+#
+# windows-check (задача verify): нативная сборка x86_64-pc-windows-msvc на
+# Windows-раннере, запуск бинарника, токен в Credential Manager, MCP initialize
+# через stdio и HTTP (scripts/ci/windows-smoke.ps1), упаковка и загрузка в
+# заглушку API (scripts/ci/windows-release-test.ps1). Тесты и clippy под Windows
+# в CI не запускаются (логика общая и проверяется на Linux); вручную —
+# scripts/ci/windows-build.ps1 -Check. Каталог сборки cargo на раннере постоянный
+# (%LOCALAPPDATA%\wiki-mcp-ci\target пользователя раннера, отдельно от других
+# проектов), сборка разбита на кубы (scripts/ci/windows-build.ps1 -BudgetSeconds).
 #
 # sign-check: ручная проверка подписи Developer ID и нотаризации
 # (scripts/release/macos-sign.sh). Workflow не указан в `on`, поэтому PR и push
@@ -35,14 +46,18 @@
 #                    filipov-dev/wiki-mcp (scripts/release/sync-public.sh,
 #                    белый список и проверки — export-public.sh);
 #                    черновик релиза там же (publish-release.sh --prepare).
-#   release-linux-x86_64, release-linux-aarch64, release-macos
-#   (needs: release-source)
+#   release-linux-x86_64, release-linux-aarch64, release-macos,
+#   release-windows-x86_64 (needs: release-source)
 #                    сборка (Linux — статическая, musl, cargo-zigbuild:
 #                    scripts/release/musl-build.sh), архив
 #                    wiki-mcp-<tag>-<platform>.tar.gz и его загрузка
 #                    в черновик; macOS — с подписью Developer ID и
-#                    нотаризацией. SHA-256 архива — в outputs задачи.
-#   release-publish  (needs: три сборки) SHA256SUMS из outputs, проверка ассетов,
+#                    нотаризацией; Windows — нативная MSVC-сборка со статическим
+#                    CRT, без подписи кода, архив wiki-mcp-<tag>-windows-x86_64.zip
+#                    (scripts/ci/windows-build.ps1, scripts/release/windows-package.ps1,
+#                    загрузка — scripts/release/windows-upload.ps1). SHA-256
+#                    архива — в outputs задачи.
+#   release-publish  (needs: четыре сборки) SHA256SUMS из outputs, проверка ассетов,
 #                    описание и публикация релиза.
 #   release-tap      (needs: release-publish) формула Formula/wiki-mcp.rb в
 #                    публичном tap filipov-dev/homebrew-tap (scripts/release/update-tap.sh):
@@ -56,7 +71,8 @@
 #                    адреса и суммы — из update-tap.sh --assets-out). Пользователь
 #                    берёт его по постоянному анонимному адресу tar.gz ветки:
 #                    curl -fsSL https://codeload.sourcecraft.tech/filipov-dev/wiki-mcp/tarball/refs/heads/install | tar -xzO | sh
-# Windows в релизе нет (отдельная задача). Архивы между задачами не передаются:
+# Homebrew и install.sh Windows не касаются: Windows-архив есть только в релизе
+# и в SHA256SUMS. Архивы между задачами не передаются:
 # артефакты SourceCraft CI только хранятся для скачивания, а outputs задач
 # ограничены 1 МБ. Поэтому каждая сборка сама грузит свой архив в черновик,
 # а в задачу публикации приходят только суммы.
@@ -72,6 +88,22 @@
 # после правки update-tap.sh). Как sign-check, в `on` не указан:
 #   POST /repos/filipov-dev/wiki-mcp-server/cicd/runs
 #   {"workflows":[{"name":"tap-sync"}]}
+#
+# spec-drift: не отстал ли снимок официальной спецификации от Wiki API.
+# Скачивает https://api.wiki.yandex.net/v1/openapi.json и оглавление
+# документации https://yandex.ru/support/wiki/ru/llms.txt (публичные, без
+# токена) и печатает в лог разницу с crates/wiki-api/spec/wiki.upstream.json
+# и overlay.json (crates/wiki-api/spec/spec_drift.py): новые, удалённые и
+# изменённые операции, отдельно — новые операции без записи в overlay.json,
+# изменённые схемы и новые или пропавшие страницы операций справочника.
+# Без изменений отчёт пустой. Код 3 — есть расхождения (задача красная, снимок
+# обновляют обычным PR), 1 — источник недоступен или не разобрался. Одна лёгкая
+# задача (образ python slim, секунды работы) раз в неделю по расписанию —
+# в понедельник, через полчаса после такой же проверки tracker-mcp, чтобы не
+# занимать оба Linux-раннера одновременно; расписание работает только из main,
+# от имени того, кто последним менял блок schedule. Вручную:
+#   POST /repos/filipov-dev/wiki-mcp-server/cicd/runs
+#   {"workflows":[{"name":"spec-drift"}]}
 
 on:
   push:
@@ -90,6 +122,11 @@ on:
   pull_request:
     - workflows:
         - verify
+  schedule:
+    - workflows:
+        - spec-drift
+      cron: "30 6 * * 1"
+      description: spec drift weekly
 
 workflows:
   verify:
@@ -101,6 +138,7 @@ workflows:
       - verify-linux
       - verify-linux-musl-x86_64
       - build-macos
+      - windows-check
 
   # needs и outputs работают только для задач, описанных внутри workflow.
   release:
@@ -201,9 +239,44 @@ workflows:
               - bash scripts/release/package.sh "$SOURCECRAFT_COMMIT_REF_NAME" macos-universal target/universal-apple-darwin/release/wiki-mcp target/dist-macos
               - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-macos --no-publish
 
+      # Нативная сборка на Windows-раннере (MSVC, статический CRT). Строки script
+      # выполняет bash из Git for Windows, поэтому каждая — вызов powershell с
+      # файлом; тег скрипты берут из SOURCECRAFT_COMMIT_REF_NAME сами. Bash-скрипты
+      # публикации здесь не подходят (нет jq), загрузку в черновик делает
+      # windows-upload.ps1. Подписи кода для Windows нет. Сборка разбита на два
+      # куба из-за лимита куба (см. задачу windows-check в verify).
+      - name: release-windows-x86_64
+        needs: [release-source]
+        runs_on: [ "self-hosted", "windows" ]
+        outputs:
+          SHA256: ${{ cubes.package-and-upload.outputs.SHA256 }}
+        cubes:
+          - name: build-1
+            env:
+              CI: "true"
+              CARGO_TERM_COLOR: never
+            script:
+              - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050
+          - name: build-2
+            env:
+              CI: "true"
+              CARGO_TERM_COLOR: never
+            script:
+              - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050 -Final
+          - name: smoke
+            script:
+              - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-smoke.ps1 target/x86_64-pc-windows-msvc/release/wiki-mcp.exe
+          - name: package-and-upload
+            env:
+              CI: "true"
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+            script:
+              - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/release/windows-package.ps1 -Binary target/x86_64-pc-windows-msvc/release/wiki-mcp.exe -OutDir target/dist-windows
+              - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/release/windows-upload.ps1 -File target/dist-windows
+
       - name: release-publish
         runs_on: [ "self-hosted", "fast" ]
-        needs: [release-linux-x86_64, release-linux-aarch64, release-macos]
+        needs: [release-linux-x86_64, release-linux-aarch64, release-macos, release-windows-x86_64]
         cubes:
           - name: publish
             image: docker.io/library/buildpack-deps:bookworm-scm
@@ -213,8 +286,9 @@ workflows:
               SHA256_LINUX_X86_64: ${{ tasks.release-linux-x86_64.outputs.SHA256 }}
               SHA256_LINUX_AARCH64: ${{ tasks.release-linux-aarch64.outputs.SHA256 }}
               SHA256_MACOS_UNIVERSAL: ${{ tasks.release-macos.outputs.SHA256 }}
+              SHA256_WINDOWS_X86_64: ${{ tasks.release-windows-x86_64.outputs.SHA256 }}
             script:
-              - bash scripts/release/write-checksums.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-sums "linux-x86_64=$SHA256_LINUX_X86_64" "linux-aarch64=$SHA256_LINUX_AARCH64" "macos-universal=$SHA256_MACOS_UNIVERSAL"
+              - bash scripts/release/write-checksums.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-sums "linux-x86_64=$SHA256_LINUX_X86_64" "linux-aarch64=$SHA256_LINUX_AARCH64" "macos-universal=$SHA256_MACOS_UNIVERSAL" "windows-x86_64=$SHA256_WINDOWS_X86_64"
               - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-sums
 
       # Релиз к этому моменту опубликован, сбой здесь его не откатывает.
@@ -264,6 +338,20 @@ workflows:
               - TAG="$(bash scripts/release/latest-tag.sh)"
               - bash scripts/release/update-tap.sh "$TAG" --assets-out target/release-assets/assets.txt
               - bash scripts/release/update-installer.sh "$TAG" target/release-assets/assets.txt
+
+  spec-drift:
+    tasks:
+      - name: spec-drift
+        runs_on: [ "self-hosted", "fast" ]
+        cubes:
+          # Нужен только Python 3.10+ без сторонних пакетов; в репозиторий
+          # ничего не пишется (байткод тоже).
+          - name: check
+            image: docker.io/library/python:3.13-slim-bookworm
+            env:
+              PYTHONDONTWRITEBYTECODE: "1"
+            script:
+              - python3 -I crates/wiki-api/spec/spec_drift.py
 
 tasks:
   - name: verify-linux
@@ -330,6 +418,41 @@ tasks:
           - DEBIAN_FRONTEND=noninteractive apt-get update -qq
           - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl >/dev/null
           - sh scripts/ci/install-test.sh target/install-fixture
+
+  # Нативные кубы на Windows-раннере: строки script выполняет оболочка раннера,
+  # поэтому каждая строка — вызов powershell с файлом скрипта (одинаково
+  # работает из cmd, PowerShell и bash). Переменные CI скрипты читают сами
+  # ($env:...), без подстановки в строке script.
+  #
+  # Сборка с нуля дольше одного куба, поэтому она разбита на два куба с одним
+  # вызовом windows-build.ps1 -BudgetSeconds: куб, которому не хватило
+  # времени, останавливает cargo и завершается успешно, следующий продолжает с
+  # готовых артефактов (каталог сборки постоянный, в профиле пользователя
+  # раннера), последний (-Final) падает, если сборка так и не закончилась. Кубы
+  # после завершения сборки выходят сразу.
+  - name: windows-check
+    runs_on: [ "self-hosted", "windows" ]
+    cubes:
+      - name: build-1
+        env:
+          CI: "true"
+          CARGO_TERM_COLOR: never
+        script:
+          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050
+      - name: build-2
+        env:
+          CI: "true"
+          CARGO_TERM_COLOR: never
+        script:
+          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050 -Final
+      # Нативные кубы одной задачи работают в общем окружении раннера:
+      # бинарник из предыдущего куба остаётся на месте.
+      - name: smoke
+        script:
+          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-smoke.ps1 target/x86_64-pc-windows-msvc/release/wiki-mcp.exe
+      - name: release-steps
+        script:
+          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-release-test.ps1 target/x86_64-pc-windows-msvc/release/wiki-mcp.exe
 
   - name: build-macos
     runs_on: [ "self-hosted", "macos" ]

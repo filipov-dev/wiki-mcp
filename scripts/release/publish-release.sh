@@ -261,6 +261,7 @@ for name in "${files[@]}"; do
   fi
   case "$name" in
     *.tar.gz) mime=application/gzip ;;
+    *.zip) mime=application/zip ;;
     *) mime=text/plain ;;
   esac
   size="$(wc -c < "$ASSETS_DIR/$name" | tr -d ' ')"
@@ -305,8 +306,10 @@ notes="Prebuilt \`wiki-mcp\` $TAG binaries.
 | macOS (universal: Apple silicon and Intel), signed and notarized | \`wiki-mcp-$TAG-macos-universal.tar.gz\` |
 | Linux x86_64 (static, musl) | \`wiki-mcp-$TAG-linux-x86_64.tar.gz\` |
 | Linux aarch64 (static, musl) | \`wiki-mcp-$TAG-linux-aarch64.tar.gz\` |
+| Windows x86_64 (not code-signed: SmartScreen may warn on first run) | \`wiki-mcp-$TAG-windows-x86_64.zip\` |
 
-Each archive contains the \`wiki-mcp\` binary, \`README.md\` and the licenses.
+Each archive contains the \`wiki-mcp\` binary (\`wiki-mcp.exe\` on Windows),
+\`README.md\` and the licenses.
 For the list of changes, see the commit history."
 if [ -n "$sums" ]; then
   notes="$notes

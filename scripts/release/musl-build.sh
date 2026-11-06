@@ -21,9 +21,6 @@ set -euo pipefail
 log() { printf '%s\n' "$*" >&2; }
 die() { log "ОШИБКА: $*"; exit 1; }
 
-# Закреплённая версия: поддерживает Zig из install-zig.sh.
-CARGO_ZIGBUILD_VERSION="0.24.0"
-
 [ $# -eq 2 ] || { log "usage: $0 <x86_64|aarch64> <out-dir>"; exit 2; }
 ARCH="$1"
 OUT="$2"
@@ -49,13 +46,9 @@ ZIG_DIR="$(bash "$ROOT/scripts/release/install-zig.sh")"
 export PATH="$ZIG_DIR:$PATH"
 log "    zig $(zig version)"
 
-TOOLS_ROOT="$ROOT/target/release-tools/cargo-zigbuild-$CARGO_ZIGBUILD_VERSION"
-if ! "$TOOLS_ROOT/bin/cargo-zigbuild" --version 2>/dev/null | grep -q " $CARGO_ZIGBUILD_VERSION\$"; then
-  log "==> cargo install cargo-zigbuild $CARGO_ZIGBUILD_VERSION"
-  cargo install --locked --quiet --version "$CARGO_ZIGBUILD_VERSION" \
-    --root "$TOOLS_ROOT" cargo-zigbuild >&2
-fi
-export PATH="$TOOLS_ROOT/bin:$PATH"
+ZIGBUILD_DIR="$(bash "$ROOT/scripts/release/install-cargo-zigbuild.sh")"
+export PATH="$ZIGBUILD_DIR:$PATH"
+log "    $(cargo-zigbuild --version)"
 
 log "==> cargo zigbuild --release --locked --target $RUST_TARGET"
 # Символы в релизном бинарнике не нужны: без них он заметно меньше.

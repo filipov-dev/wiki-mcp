@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Проверки на Linux в Docker-образе rust:<версия> (задача verify-linux).
 # Запускается из корня репозитория: shellcheck скриптов, fmt, clippy и тесты
-# всего workspace, свежесть объединённой спецификации.
+# всего workspace, свежесть объединённой спецификации и запуск spec_drift.py
+# без сети.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -27,6 +28,10 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 # Байткод не пишем: каталог spec/ попадает в git status раннера.
 PYTHONDONTWRITEBYTECODE=1 python3 -I crates/wiki-api/spec/build_openapi.py --check
+# Скрипт workflow spec-drift без сети: снимок против самого себя — пустой отчёт.
+# Так verify ловит поломку скрипта, который иначе запускается только из main.
+PYTHONDONTWRITEBYTECODE=1 python3 -I crates/wiki-api/spec/spec_drift.py \
+  --spec crates/wiki-api/spec/wiki.upstream.json --skip-llms
 
 # Тулчейн и компоненты (rustfmt, clippy) берутся из rust-toolchain.toml.
 # Без аргументов rustup ставит именно активный по этому файлу тулчейн.
