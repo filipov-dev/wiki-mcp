@@ -14,8 +14,15 @@ MCP-инструменты.
 - tags — один slug набора инструментов (toolset), список наборов — в
   верхнеуровневом tags с флагом x-default-enabled;
 - x-access-level — read, write или destructive;
+- parameter_descriptions — описания параметров по имени; общий словарь
+  верхнего уровня дополнения действует на все операции, словарь операции
+  его уточняет. Схемы параметров остаются из официальной спецификации;
 - остальные поля операции из дополнения (summary, description, externalDocs,
-  parameters, requestBody и другие) заменяют поля официальной спецификации.
+  parameters, requestBody, responses и другие) заменяют поля официальной
+  спецификации.
+
+У каждой операции после объединения должны быть summary, description и
+externalDocs.url.
 
 Только стандартная библиотека Python 3.10+, без сети.
 """
@@ -36,7 +43,11 @@ OUT = HERE / "wiki.openapi.json"
 METHODS = ("get", "post", "put", "patch", "delete")
 ACCESS_LEVELS = ("read", "write", "destructive")
 # Ключи дополнения, которые обрабатываются отдельно и в операцию не копируются.
-SPECIAL_KEYS = {"name", "toolset"}
+SPECIAL_KEYS = {"name", "toolset", "parameter_descriptions"}
+# Верхнеуровневые поля дополнения, которые заменяют поля официальной спецификации.
+TOP_LEVEL_KEYS = ("info", "servers", "externalDocs", "security")
+# Поля, без которых операция не попадёт в инструменты.
+REQUIRED_FIELDS = ("summary", "description")
 
 
 def fail(message: str) -> None:
@@ -60,10 +71,12 @@ def build(upstream: dict, overlay: dict) -> dict:
             if name in target:
                 fail(f"components.{section}.{name} уже есть в официальной спецификации")
             target[name] = value
-    for key in ("info", "servers", "externalDocs"):
+    for key in TOP_LEVEL_KEYS:
         if key in overlay:
             spec[key] = overlay[key]
 
+    common_descriptions = overlay.get("parameter_descriptions", {})
+    used_common = set()
     extra = overlay.get("operations", {})
     seen_keys = set()
     seen_names = set()
@@ -91,10 +104,41 @@ def build(upstream: dict, overlay: dict) -> dict:
             for field, value in patch.items():
                 if field not in SPECIAL_KEYS:
                     op[field] = value
+            used_common |= describe_parameters(
+                key, op, common_descriptions, patch.get("parameter_descriptions", {})
+            )
+            for field in REQUIRED_FIELDS:
+                if not str(op.get(field, "")).strip():
+                    fail(f"{key}: нет {field}")
+            if not str(op.get("externalDocs", {}).get("url", "")).strip():
+                fail(f"{key}: нет externalDocs.url")
     unknown = sorted(set(extra) - seen_keys)
     if unknown:
         fail(f"в overlay.json есть операции, которых нет в спецификации: {unknown}")
+    unused = sorted(set(common_descriptions) - used_common)
+    if unused:
+        fail(f"общие описания параметров ни к чему не применились: {unused}")
     return spec
+
+
+def describe_parameters(key: str, op: dict, common: dict, own: dict) -> set:
+    """Проставляет описания параметров операции; возвращает применённые общие имена."""
+    params = op.get("parameters", [])
+    names = {param.get("name") for param in params}
+    missing = sorted(set(own) - names)
+    if missing:
+        fail(f"{key}: в parameter_descriptions есть параметры, которых нет в операции: {missing}")
+    used = set()
+    for param in params:
+        if "$ref" in param:
+            fail(f"{key}: описание параметра по $ref не поддерживается")
+        name = param["name"]
+        if name in own:
+            param["description"] = own[name]
+        elif name in common:
+            param["description"] = common[name]
+            used.add(name)
+    return used
 
 
 def render(spec: dict) -> str:

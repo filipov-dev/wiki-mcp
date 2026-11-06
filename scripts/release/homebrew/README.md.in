@@ -1,0 +1,63 @@
+# Homebrew tap for filipov-dev tools
+
+Homebrew formulas for command-line tools published by
+[filipov-dev](https://sourcecraft.dev/filipov-dev) on SourceCraft.
+
+## Add the tap
+
+The tap lives on SourceCraft, not GitHub, so `brew tap` needs the full clone URL:
+
+```sh
+brew tap filipov-dev/tap https://git.sourcecraft.dev/filipov-dev/homebrew-tap.git
+```
+
+Install formulas by their full name (`filipov-dev/tap/<formula>`): Homebrew then
+records that you trust this formula from a third-party tap.
+
+## Formulas
+
+### sourcecraft-mcp
+
+MCP server and CLI for the SourceCraft REST API.
+Source and releases: <https://sourcecraft.dev/filipov-dev/sourcecraft-mcp>.
+
+```sh
+brew install filipov-dev/tap/sourcecraft-mcp
+sourcecraft-mcp connect claude-code   # or: sourcecraft-mcp connect codex
+```
+
+### tracker-mcp
+
+MCP server and CLI for the Yandex Tracker REST API.
+Source and releases: <https://sourcecraft.dev/filipov-dev/tracker-mcp>.
+
+```sh
+brew install filipov-dev/tap/tracker-mcp
+tracker-mcp connect claude-code   # or: tracker-mcp connect codex
+```
+
+### wiki-mcp
+
+MCP server and CLI for the Yandex Wiki Public API.
+Source and releases: <https://sourcecraft.dev/filipov-dev/wiki-mcp>.
+
+```sh
+brew install filipov-dev/tap/wiki-mcp
+wiki-mcp connect claude-code   # or: wiki-mcp connect codex
+```
+
+Platforms for all of them: macOS (universal binary for Apple silicon and Intel, signed
+and notarized); Linux x86_64 and aarch64 (static binaries, no runtime dependencies).
+
+## Upgrade and remove
+
+```sh
+brew update && brew upgrade <formula>
+brew uninstall <formula>
+brew untap filipov-dev/tap
+```
+
+## About this repository
+
+Formulas are updated automatically when a tool is released. Please report
+problems in the repository of the tool itself.
