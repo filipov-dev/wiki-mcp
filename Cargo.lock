@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "wiki-api"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3208,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "wiki-mcp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "wiki-mcp-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "hmac",
