@@ -198,11 +198,11 @@ wiki-mcp serve --status [--profile <имя>] [--allow-write] [--allow-destructiv
 ```text
 wiki-mcp serve --http [--listen <IP:порт>] [--allowed-host <имя>]... [--allowed-origin <origin>]...
                       [--org-id <ID> | --cloud-org-id <ID>] [--max-request-bytes <байты>]
-                      [--profile <имя>] [--allow-write] [--allow-destructive] [--toolsets <набор,...>|all]
+                      [--allow-write] [--allow-destructive] [--toolsets <набор,...>|all]
                       [--tools-file <путь>]... [--timeout <секунды>] [--max-response-bytes <байты>] [--log-level <уровень>]
 ```
 
-Запускает тот же сервер как HTTP-сервис (Streamable HTTP без сессий): `POST /mcp` и `GET /health`, по умолчанию на `127.0.0.1:8767`. Токенов и системного хранилища в этом режиме нет: каждый запрос агента несёт токен в `Authorization: OAuth <токен>` (или `Bearer <IAM-токен>`) и организацию в `X-Org-Id` или `X-Cloud-Org-Id`, если её не задаёт флаг сервера. Уровень доступа берётся из профиля так же, как в stdio (`--profile`, иначе `default`; профиля может не быть — тогда только чтение): `--allow-write` и `--allow-destructive` его только сужают, на macOS права сверх чтения должны быть одобрены. Наборы и пользовательские инструменты (`--tools-file`) задаются только флагами, локальные файлы выключены, каталоги `allow_path` профиля не используются; `--allow-path`, `--status` и `--dynamic-toolsets` вместе с `--http` — ошибка.
+Запускает тот же сервер как HTTP-сервис (Streamable HTTP без сессий): `POST /mcp` и `GET /health`, по умолчанию на `127.0.0.1:8767`. Профилей и системного хранилища в этом режиме нет: каждый запрос агента несёт токен в `Authorization: OAuth <токен>` (или `Bearer <IAM-токен>`) и организацию в `X-Org-Id` или `X-Cloud-Org-Id`, если её не задаёт флаг сервера. Уровень доступа (`--allow-write`, `--allow-destructive`), наборы и пользовательские инструменты (`--tools-file`) задаются только флагами: [права профиля](#права-профиля) и их одобрение на macOS относятся только к stdio. Локальные файлы выключены; `--profile`, `--allow-path`, `--status` и `--dynamic-toolsets` вместе с `--http` — ошибка.
 
 | Флаг | Назначение |
 | --- | --- |

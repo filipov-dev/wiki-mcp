@@ -167,7 +167,7 @@ pub fn api_search_tool() -> Tool {
         If the tool is registered, call it directly. If only its toolset is disabled, enable it \
         with `enable_toolset` when the server offers that tool, or call the same method and path \
         with `api_request`, or ask the user to add the toolset. If it needs a higher access \
-        level, ask the user to allow it for the server's profile. Registered operation \
+        level, ask the user to allow it as `note` says. Registered operation \
         tools and `api_request` accept an optional `jq` filter to shrink the response.\n\n\
         Access: read-only (does not call the API).";
     let mut tool = Tool::new(API_SEARCH_TOOL, description, Arc::new(schema));
@@ -614,7 +614,7 @@ fn insert_availability(entry: &mut Map<String, Value>, op: Availability, registr
     let mut needs = Vec::new();
     let access_ok = registry.max_access().allows(op.access);
     if !access_ok {
-        needs.push(access_requirement(op.access));
+        needs.push(access_requirement(op.access, registry.local_files()));
     }
     if registry.is_dynamic() {
         // Набор агент включает сам; флаг нужен только для уровня доступа.
@@ -652,7 +652,7 @@ fn insert_availability(entry: &mut Map<String, Value>, op: Availability, registr
         format!(
             "Needs a higher access level than this server allows: ask the user to {} if the \
              change is intended.",
-            access_hint(op.access)
+            access_hint(op.access, registry.local_files())
         )
     };
     entry.insert("note".into(), json!(note));

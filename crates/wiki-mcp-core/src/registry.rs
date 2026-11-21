@@ -147,7 +147,7 @@ impl ToolRegistry {
                         tool.name,
                         access_verb(op.access),
                         access_name(options.max_access),
-                        access_hint(op.access),
+                        access_hint(op.access, options.local_machine),
                     ),
                 );
             } else {
@@ -354,7 +354,7 @@ impl ToolRegistry {
                 "tool `{name}` is not available on this server: it reads or writes a local file, \
                  and this server runs on another machine (HTTP mode) and cannot access the \
                  agent's files. To attach a file from your machine, use `{upload}` (it needs \
-                 `write` access); to download one, ask the user to do it in Wiki, or to use a \
+                 --allow-write); to download one, ask the user to do it in Wiki, or to use a \
                  local (stdio) `wiki-mcp serve`",
                 upload = crate::CREATE_UPLOAD_URL_TOOL,
             ));
@@ -373,7 +373,7 @@ impl ToolRegistry {
                  access. Ask the user to {} if this change is intended",
                 access_verb(access),
                 access_name(self.max_access),
-                access_hint(access),
+                access_hint(access, self.local_files),
             ));
         }
         if !self.toolset_enabled(toolset) {
@@ -535,26 +535,43 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Что пользователь делает, чтобы включить уровень `access`: права — настройка профиля
-/// сервера (флаги запуска их только сужают), на macOS повышение ещё и одобряется Touch ID.
-/// Фраза продолжает «Ask the user to …».
-pub fn access_hint(access: AccessLevel) -> String {
+/// Флаг сервера, который включает уровень доступа `access` в HTTP-режиме: там уровень
+/// задаёт оператор флагами `serve --http`.
+pub fn access_flag(access: AccessLevel) -> &'static str {
+    match access {
+        AccessLevel::Read => "no extra flag",
+        AccessLevel::Write => "--allow-write",
+        AccessLevel::Destructive => "--allow-destructive",
+    }
+}
+
+/// Что пользователь делает, чтобы включить уровень `access`; фраза продолжает «Ask the user
+/// to …». У локального сервера (`local_machine`) права — настройка профиля: флаги запуска их
+/// только сужают, а на macOS повышение ещё и одобряется Touch ID. В HTTP-режиме уровень
+/// задают флаги `serve --http`.
+pub fn access_hint(access: AccessLevel, local_machine: bool) -> String {
     match access {
         AccessLevel::Read => "keep the read-only access".to_owned(),
-        level => format!(
+        level if local_machine => format!(
             "allow `{}` access for the server's profile with `wiki-mcp ui` and restart the \
              server",
             access_name(level)
         ),
+        level => format!("restart the server with {}", access_flag(level)),
     }
 }
 
-/// Короткое название недостающего уровня для `enable_with` в `api_search`.
-pub fn access_requirement(access: AccessLevel) -> String {
-    format!(
-        "`{}` access for the server's profile (`wiki-mcp ui`)",
-        access_name(access)
-    )
+/// Короткое название недостающего уровня для `enable_with` в `api_search`: у локального
+/// сервера — права профиля, в HTTP-режиме — флаг.
+pub fn access_requirement(access: AccessLevel, local_machine: bool) -> String {
+    if local_machine {
+        format!(
+            "`{}` access for the server's profile (`wiki-mcp ui`)",
+            access_name(access)
+        )
+    } else {
+        access_flag(access).to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -751,6 +768,25 @@ mod tests {
 
         let err = ToolRegistry::new(&options(AccessLevel::Read, Some(&["Таблицы"]))).unwrap_err();
         assert!(err.contains("unknown toolset `Таблицы`"), "{err}");
+    }
+
+    /// stdio-сервер отправляет к правам профиля, HTTP-сервер — к флагам оператора.
+    #[test]
+    fn access_hints_depend_on_the_transport() {
+        let local = access_hint(AccessLevel::Write, true);
+        assert!(local.contains("`wiki-mcp ui`"), "{local}");
+        assert!(!local.contains("--allow-write"), "{local}");
+        let http = access_hint(AccessLevel::Destructive, false);
+        assert_eq!(http, "restart the server with --allow-destructive");
+        assert_eq!(
+            access_requirement(AccessLevel::Write, false),
+            "--allow-write"
+        );
+        assert!(access_requirement(AccessLevel::Write, true).contains("profile"));
+        assert_eq!(
+            access_hint(AccessLevel::Read, false),
+            "keep the read-only access"
+        );
     }
 
     #[test]

@@ -117,9 +117,13 @@ pub fn api_request_tool(max_access: AccessLevel, local_files: bool) -> Tool {
              read-only operations such as POST /v1/search); others are refused with the access \
              level the user would need."
         }
-        AccessLevel::Write => {
+        AccessLevel::Write if local_files => {
             "This server allows reading and changing data; deleting and changing access rights \
              need `destructive` access for the server's profile."
+        }
+        AccessLevel::Write => {
+            "This server allows reading and changing data; deleting and changing access rights \
+             need --allow-destructive."
         }
         AccessLevel::Destructive => {
             "This server allows reading, changing and deleting data; confirm destructive \
@@ -174,7 +178,7 @@ pub fn prepare(
     // Уровень доступа проверяется раньше всего остального: в отказе не раскрываются
     // подробности о локальных файлах.
     let decision = required_access(method, &path);
-    check_access(method, &path, &decision, max_access)?;
+    check_access(method, &path, &decision, max_access, !files.is_disabled())?;
     check_bodies(method, &path, &decision, present(SAVE_TO_ARG), files)?;
 
     if method == HttpMethod::Get && present("body") {
@@ -262,6 +266,7 @@ fn check_access(
     path: &str,
     decision: &AccessDecision,
     max_access: AccessLevel,
+    local_machine: bool,
 ) -> Result<(), ToolError> {
     if max_access.allows(decision.required) {
         return Ok(());
@@ -284,7 +289,7 @@ fn check_access(
         method.as_str(),
         access_name(decision.required),
         access_name(max_access),
-        access_hint(decision.required),
+        access_hint(decision.required, local_machine),
     )))
 }
 

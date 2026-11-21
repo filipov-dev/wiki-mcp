@@ -766,7 +766,7 @@ pub fn server_instructions(
     files: &FilePolicy,
 ) -> String {
     let access = match options.max_access {
-        AccessLevel::Read => {
+        AccessLevel::Read if options.local_machine => {
             "This server is read-only: only tools that read data are available. Tools that \
              create or change data (pages, comments, grids, attachments) are enabled when the \
              user allows `write` access for the server's profile, and tools that delete data or \
@@ -774,11 +774,23 @@ pub fn server_instructions(
              ui`, then restarts the server). If a task needs them, ask the user instead of \
              looking for workarounds."
         }
-        AccessLevel::Write => {
+        AccessLevel::Read => {
+            "This server is read-only: only tools that read data are available. Tools that \
+             create or change data (pages, comments, grids, attachments) are enabled when the \
+             user starts the server with --allow-write, and tools that delete data or change \
+             access rights with --allow-destructive. If a task needs them, ask the user \
+             instead of looking for workarounds."
+        }
+        AccessLevel::Write if options.local_machine => {
             "This server can read, create and change data, but not delete it or change access \
              rights: those tools need `destructive` access for the server's profile \
              (`wiki-mcp ui`). Confirm changes with the user when they were not explicitly \
              requested."
+        }
+        AccessLevel::Write => {
+            "This server can read, create and change data, but not delete it or change access \
+             rights: those tools need the user to start the server with --allow-destructive. \
+             Confirm changes with the user when they were not explicitly requested."
         }
         AccessLevel::Destructive => {
             "This server can read, change and delete data and change access rights to pages. \

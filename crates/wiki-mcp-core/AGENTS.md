@@ -10,6 +10,6 @@
 
 - Ядро не зависит от транспорта: никакого stdio, HTTP-сервера и CLI. Транспорт — в `crates/wiki-mcp`.
 - Инструменты строятся из таблицы операций `wiki-api`; вручную пишутся только составные инструменты и `api_request`/`api_search`.
-- Инструмент выше разрешённого уровня доступа не регистрируется. Подсказки, как поднять уровень, указывают на права профиля сервера и `wiki-mcp ui` (`registry::access_hint`, `registry::access_requirement`), а не на флаги `serve`: флаги только сужают права профиля. `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) выставляются по уровню доступа операции.
+- Инструмент выше разрешённого уровня доступа не регистрируется. Подсказки, как поднять уровень (`registry::access_hint`, `registry::access_requirement`), зависят от `local_machine`: у stdio-сервера они указывают на права профиля и `wiki-mcp ui` (флаги только сужают права профиля), в HTTP-режиме — на флаги `--allow-write`/`--allow-destructive`. `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) выставляются по уровню доступа операции.
 - Ответ инструмента — JSON-ответ Wiki API; ошибки Wiki — `isError: true` с HTTP-статусом и телом ошибки без секретов.
 - Тесты поднимают сервер в памяти и ходят в mock Wiki API (`wiremock`), без сети и реальных токенов.

@@ -11,15 +11,12 @@
 //! строки их только сужают, на macOS права сверх чтения ещё и должны быть одобрены
 //! владельцем ([`mcp_kit::approval`]). Наборы: флаги, иначе профиль, иначе по умолчанию.
 //!
-//! HTTP ([`http_server`]): хранилища нет, токен (и организация, если её не задаёт флаг
-//! сервера) приходит в заголовках каждого запроса агента и нигде не сохраняется. Из профиля
-//! (`--profile`, иначе `default`; профиля может и не быть — тогда только чтение) берётся только
-//! уровень доступа, тем же путём, что в stdio: одобрение на macOS, флаги только сужают. Так
-//! уровень доступа одинаково задаётся для обоих режимов, и запуск с флагами доступа не
-//! расширяет права профиля. Если `--profile` не задан, а профили не читаются, HTTP-сервер
-//! работает только на чтение с предупреждением: раньше профилей он не читал вовсе. Наборы —
-//! только флагами, локальные файлы выключены
-//! (`ServerOptions::local_machine = false`), поэтому каталоги профиля не используются.
+//! HTTP ([`http_server`]): профилей и хранилища нет, токен (и организация, если её не задаёт
+//! флаг сервера) приходит в заголовках каждого запроса агента и нигде не сохраняется. Уровень
+//! доступа и наборы задаёт оператор флагами `serve --http`: права профиля и одобрение на macOS
+//! относятся только к stdio (`serve`, `call`, `connect`). Токен в HTTP-режиме виден агенту,
+//! поэтому уровень сервера — страховка от ошибок, а не граница. Локальные файлы выключены
+//! (`ServerOptions::local_machine = false`).
 //!
 //! `serve --status` печатает действующие настройки (профиль, тип токена, организация, уровень
 //! доступа и его одобрение, наборы, разрешённые каталоги) и выходит, не запуская сервер и не
@@ -52,8 +49,8 @@ use wiki_api::executor::{ApiClient, ClientConfig, Credentials, OrgId};
 use wiki_api::iam::IamTokens;
 use wiki_api::{AccessLevel, OrgKind, Organization};
 use wiki_mcp_core::{
-    ALL_TOOLSETS, FilePolicy, ServerOptions, ToolRegistry, WikiServer, access_name,
-    default_toolsets, normalize_toolsets,
+    ALL_TOOLSETS, FilePolicy, ServerOptions, ToolRegistry, WikiServer, access_from_flags,
+    access_name, default_toolsets, normalize_toolsets,
 };
 
 use crate::cli::{jq_worker, tools};
@@ -132,22 +129,23 @@ profiles and no stored tokens: every request must carry the agent's Wiki token i
 `Authorization: OAuth <token>` (OAuth token) or `Authorization: Bearer <token>` (Yandex Cloud \
 IAM token), and the organization in `X-Org-Id` or `X-Cloud-Org-Id` unless the server is bound \
 to one with --org-id or --cloud-org-id (then a different organization in a request is \
-rejected). The access level comes from the profile (--profile, default `default`; without a \
-profile the server is read-only) the same way as over stdio: the flags only narrow it, and on \
-macOS it must be approved; no other setting of the profile is used. Toolsets come from the \
-command line only. Local files are disabled: there are no upload and download tools. The Host header must be a loopback name, the \
+rejected). Access level and toolsets come from the command line only: --allow-write and \
+--allow-destructive set the access of the HTTP server (profiles and their access are for stdio \
+only). Local files are disabled: there are no upload and download tools. The Host header must \
+be a loopback name, the \
 --listen address or an --allowed-host; browser requests are rejected unless their Origin is \
 allowed with --allowed-origin. Outside loopback, put the server behind a TLS reverse proxy.")]
 pub struct ServeArgs {
-    /// Profile with the token, organization and access [default: default]. With --http only
-    /// its access is used.
-    #[arg(long)]
+    /// Profile with the token, organization and access [default: default]. Not available
+    /// with --http.
+    #[arg(long, conflicts_with = "http")]
     pub profile: Option<String>,
-    /// Limit the access to write (the profile must allow it).
+    /// Limit the access to write (the profile must allow it). With --http: allow tools that
+    /// create or modify data.
     #[arg(long)]
     pub allow_write: bool,
     /// Limit the access to destructive: also deleting data and changing access rights (the
-    /// profile must allow it; implies --allow-write).
+    /// profile must allow it; implies --allow-write). With --http: allow those tools.
     #[arg(long)]
     pub allow_destructive: bool,
     /// Comma-separated toolsets to enable, or `all`. With --dynamic-toolsets: the toolsets
@@ -267,13 +265,8 @@ impl ServeArgs {
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     init_logging(args.log_level.as_deref())?;
     args.validate()?;
-    let repo = ProfileRepo::open_default();
-    let approvals = approval::platform_store(EXE_STEM);
     if args.http {
-        let setup = HttpSetup::load(&args, repo.as_ref(), approvals.as_deref())?;
-        for warning in &setup.warnings {
-            eprintln!("wiki-mcp: {warning}");
-        }
+        let setup = HttpSetup::load(&args)?;
         tracing::info!(
             access = ?setup.options.max_access,
             toolsets = ?setup.options.toolsets,
@@ -284,7 +277,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         let (server, http) = setup.server()?;
         return http_server::run(server, listen, http).await;
     }
-    let repo = repo?;
+    let repo = ProfileRepo::open_default()?;
+    let approvals = approval::platform_store(EXE_STEM);
     if args.status {
         return status(
             &KeyringStore,
@@ -401,44 +395,16 @@ pub struct HttpSetup {
     pub config: ClientConfig,
     pub listen: SocketAddr,
     pub http: http_server::HttpOptions,
-    /// Предупреждения для stderr: профиль не прочитан или его уровень урезан до одобренного
-    /// (macOS).
-    pub warnings: Vec<String>,
 }
 
 impl HttpSetup {
-    /// Флаги запуска и уровень доступа профиля (`repo` — профили или ошибка определения
-    /// каталога конфигурации, одобрение — из `approvals`).
-    pub fn load(
-        args: &ServeArgs,
-        repo: Result<&ProfileRepo, &anyhow::Error>,
-        approvals: Option<&dyn ApprovalStore>,
-    ) -> anyhow::Result<Self> {
+    /// Настройки HTTP-сервера — только из флагов запуска: уровень доступа задаёт оператор
+    /// (`--allow-write`, `--allow-destructive`), профили не читаются.
+    pub fn load(args: &ServeArgs) -> anyhow::Result<Self> {
         args.validate()?;
         let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-        let profile = args.profile();
-        let mut warnings = Vec::new();
-        let settings = match repo
-            .map_err(|err| anyhow!("{err:#}"))
-            .and_then(|repo| repo.get(profile))
-        {
-            Ok(settings) => settings.unwrap_or_default(),
-            // HTTP-серверу профиль нужен только для уровня доступа, и раньше он профилей не
-            // читал. Если профиль не выбран явно, а профили не читаются (нет домашнего
-            // каталога, он закрыт в systemd, файл повреждён), сервер работает только на
-            // чтение и предупреждает, а не перестаёт запускаться.
-            Err(err) if args.profile.is_none() => {
-                warnings.push(format!(
-                    "cannot read the profile `{profile}` ({err:#}); the server is read-only"
-                ));
-                ProfileSettings::default()
-            }
-            Err(err) => return Err(err),
-        };
-        let resolved = resolve_http_access(args, &settings, approvals)?;
-        warnings.extend(resolved.verified.warning(EXE_STEM, profile));
         let options = ServerOptions {
-            max_access: api_level(resolved.access.level),
+            max_access: access_from_flags(args.allow_write, args.allow_destructive),
             toolsets: (!toolsets.is_empty()).then_some(toolsets),
             // Сервер не на машине агента: файловых инструментов нет, инструкции — для HTTP.
             local_machine: false,
@@ -482,7 +448,6 @@ impl HttpSetup {
             config,
             listen,
             http,
-            warnings,
         })
     }
 
@@ -538,19 +503,6 @@ fn resolve_access(
         &settings.access(),
         &args.access_request(),
     )
-}
-
-/// Права HTTP-сервера: только уровень профиля, тем же путём, что в stdio. Каталоги профиля
-/// не участвуют: в HTTP-режиме локальных файлов нет (`--allow-path` с `--http` отклоняет
-/// clap), и несуществующий на этой машине каталог профиля не мешает запуску.
-fn resolve_http_access(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-    approvals: Option<&dyn ApprovalStore>,
-) -> anyhow::Result<Resolved> {
-    let configured = ProfileAccess::new(settings.access().level, Vec::new());
-    let request = AccessRequest::from_flags(args.allow_write, args.allow_destructive, Vec::new());
-    resolve_with_hint(args.profile(), approvals, &configured, &request)
 }
 
 fn resolve_with_hint(
@@ -843,8 +795,7 @@ mod tests {
             "--max-request-bytes",
             "4096",
         ]);
-        let (_dir, repo) = http_repo(Some(settings(true, true, &[])));
-        let setup = HttpSetup::load(&args, Ok(&repo), None).unwrap();
+        let setup = HttpSetup::load(&args).unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Destructive);
         assert_eq!(
             setup.options.toolsets,
@@ -867,15 +818,7 @@ mod tests {
         assert!(server.instructions().contains("HTTP mode"));
         assert!(!server.registry().local_files());
 
-        let defaults = HttpSetup::load(&parse(&["--http"]), Ok(&repo), None).unwrap();
-        // Без флагов — уровень профиля.
-        assert_eq!(
-            defaults.options.max_access,
-            AccessLevel::Destructive,
-            "profile access"
-        );
-        let (_dir, repo) = http_repo(None);
-        let defaults = HttpSetup::load(&parse(&["--http"]), Ok(&repo), None).unwrap();
+        let defaults = HttpSetup::load(&parse(&["--http"])).unwrap();
         assert_eq!(defaults.listen, "127.0.0.1:8767".parse().unwrap());
         assert_eq!(defaults.options.max_access, AccessLevel::Read);
         assert_eq!(defaults.options.toolsets, None);
@@ -883,133 +826,45 @@ mod tests {
         assert_eq!(defaults.http.allowed_origins, Vec::<String>::new());
         assert_eq!(defaults.http.max_request_bytes, 1024 * 1024);
 
-        let org =
-            HttpSetup::load(&parse(&["--http", "--org-id", " 12345 "]), Ok(&repo), None).unwrap();
+        let org = HttpSetup::load(&parse(&["--http", "--org-id", " 12345 "])).unwrap();
         assert_eq!(org.http.org, Some(OrgId::Yandex360("12345".into())));
-        let err = HttpSetup::load(&parse(&["--http", "--org-id", "a/b"]), Ok(&repo), None)
+        let err = HttpSetup::load(&parse(&["--http", "--org-id", "a/b"]))
             .err()
             .unwrap();
         assert!(err.to_string().starts_with("--org-id: "), "{err}");
         assert!(!err.to_string().contains("a/b"), "{err}");
-        let err = HttpSetup::load(
-            &parse(&["--http", "--max-request-bytes", "0"]),
-            Ok(&repo),
-            None,
-        )
-        .err()
-        .unwrap();
+        let err = HttpSetup::load(&parse(&["--http", "--max-request-bytes", "0"]))
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("--max-request-bytes"), "{err}");
-        let err = HttpSetup::load(&parse(&["--http", "--toolsets", "repos"]), Ok(&repo), None)
+        let err = HttpSetup::load(&parse(&["--http", "--toolsets", "repos"]))
             .err()
             .unwrap();
         assert!(err.to_string().contains("unknown toolset"), "{err}");
     }
 
-    /// Профили HTTP-сервера во временном каталоге: настоящий `profiles.toml` не читаем.
-    fn http_repo(default: Option<ProfileSettings>) -> (tempfile::TempDir, ProfileRepo) {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        if let Some(settings) = default {
-            repo.upsert(DEFAULT_PROFILE, settings).unwrap();
-        }
-        (dir, repo)
-    }
-
-    /// HTTP-режим берёт из профиля только уровень доступа тем же путём, что stdio: флаги
-    /// сужают, сверх профиля — ошибка, на macOS — не больше одобренного.
+    /// HTTP-режим профилей не читает: уровень задают только флаги оператора
+    /// (`HttpSetup::load` не получает ни профилей, ни хранилища одобрений).
     #[test]
-    fn http_access_comes_from_the_profile() {
-        use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
-
-        // Профиля нет — только чтение, флаг записи — ошибка с подсказкой.
-        let (_dir, repo) = http_repo(None);
-        let err = HttpSetup::load(&parse(&["--http", "--allow-write"]), Ok(&repo), None)
-            .err()
-            .unwrap();
-        let text = err.to_string();
-        assert!(text.contains("profile allows only `read`"), "{text}");
-        assert!(text.contains("`wiki-mcp ui`"), "{text}");
-
-        // Каталог профиля, которого нет на этой машине, HTTP-режиму не мешает: файлов нет.
-        let missing = repo.path().with_file_name("missing-dir");
-        let saved = ProfileSettings {
-            allow_path: vec![missing],
-            ..settings(true, false, &[])
-        };
-        repo.upsert("robot", saved).unwrap();
-        let args = parse(&["--http", "--profile", "robot"]);
-        let setup = HttpSetup::load(&args, Ok(&repo), None).unwrap();
-        assert_eq!(setup.options.max_access, AccessLevel::Write);
-        assert!(setup.warnings.is_empty());
-        let narrowed = parse(&["--http", "--profile", "robot", "--allow-write"]);
-        assert_eq!(
-            HttpSetup::load(&narrowed, Ok(&repo), None)
-                .unwrap()
-                .options
-                .max_access,
-            AccessLevel::Write
-        );
-        let above = parse(&["--http", "--profile", "robot", "--allow-destructive"]);
-        assert!(HttpSetup::load(&above, Ok(&repo), None).is_err());
-
-        // macOS без одобрения: только чтение и предупреждение.
-        let approvals = MemoryApprovals::default();
-        let setup = HttpSetup::load(&args, Ok(&repo), Some(&approvals)).unwrap();
+    fn http_access_comes_from_the_flags_only() {
+        let setup = HttpSetup::load(&parse(&["--http"])).unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Read);
-        let warning = setup.warnings.join("\n");
-        assert!(warning.contains("not approved on this Mac"), "{warning}");
-        approvals
-            .save(
-                "robot",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]),
-            )
-            .unwrap();
-        let setup = HttpSetup::load(&args, Ok(&repo), Some(&approvals)).unwrap();
+        let setup = HttpSetup::load(&parse(&["--http", "--allow-write"])).unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Write);
-        assert!(setup.warnings.is_empty());
-    }
-
-    #[test]
-    fn http_without_readable_profiles_is_read_only() {
-        let dir = tempfile::tempdir().unwrap();
-        // Вместо файла профилей — каталог: чтение завершается ошибкой, как при закрытом
-        // домашнем каталоге.
-        std::fs::create_dir_all(dir.path().join(crate::profiles::PROFILES_FILE)).unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        let setup = HttpSetup::load(&parse(&["--http"]), Ok(&repo), None).unwrap();
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
-        let warning = setup.warnings.join("\n");
+        // Подсказки агенту в HTTP-режиме называют флаги, а не профиль.
+        let (server, _) = setup.server().unwrap();
+        let instructions = server.instructions();
         assert!(
-            warning.contains("cannot read the profile `default`"),
-            "{warning}"
+            instructions.contains("--allow-destructive"),
+            "{instructions}"
         );
-        assert!(warning.contains("read-only"), "{warning}");
-        // Флаг сверх чтения — по-прежнему ошибка.
-        assert!(HttpSetup::load(&parse(&["--http", "--allow-write"]), Ok(&repo), None).is_err());
-        // Явно выбранный профиль обязан читаться.
-        let err = HttpSetup::load(&parse(&["--http", "--profile", "robot"]), Ok(&repo), None)
-            .err()
-            .unwrap();
-        assert!(format!("{err:#}").contains("failed to read"), "{err:#}");
-
-        // Каталог конфигурации не определён: то же самое.
-        let unknown = anyhow!("cannot determine the user configuration directory");
-        let setup = HttpSetup::load(&parse(&["--http"]), Err(&unknown), None).unwrap();
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
-        assert!(setup.warnings[0].contains("configuration directory"));
-        let err = HttpSetup::load(
-            &parse(&["--http", "--profile", "robot"]),
-            Err(&unknown),
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(err.to_string().contains("configuration directory"), "{err}");
+        assert!(!instructions.contains("wiki-mcp ui"), "{instructions}");
     }
 
     #[test]
     fn http_rejects_local_only_flags() {
         for extra in [
+            &["--profile", "codex"][..],
             &["--allow-path", "/tmp"][..],
             &["--status"][..],
             &["--org-id", "1", "--cloud-org-id", "2"][..],
@@ -1483,17 +1338,11 @@ args = { idx = 42 }
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("team.toml");
         std::fs::write(&file, TOOLS_TOML).unwrap();
-        let (_repo_dir, repo) = http_repo(None);
-        let setup = HttpSetup::load(&parse(&["--http"]), Ok(&repo), None).unwrap();
+        let setup = HttpSetup::load(&parse(&["--http"])).unwrap();
         assert!(setup.options.custom_tools.is_empty());
         assert!(!setup.options.dynamic_toolsets);
         let file_arg = file.to_str().unwrap();
-        let setup = HttpSetup::load(
-            &parse(&["--http", "--tools-file", file_arg]),
-            Ok(&repo),
-            None,
-        )
-        .unwrap();
+        let setup = HttpSetup::load(&parse(&["--http", "--tools-file", file_arg])).unwrap();
         let names: Vec<&str> = setup
             .options
             .custom_tools
@@ -1508,7 +1357,7 @@ args = { idx = 42 }
         let bad = dir.path().join("bad.toml");
         std::fs::write(&bad, "[[tools]]\nname = \"x\"\n").unwrap();
         let args = parse(&["--http", "--tools-file", bad.to_str().unwrap()]);
-        let err = HttpSetup::load(&args, Ok(&repo), None).err().unwrap();
+        let err = HttpSetup::load(&args).err().unwrap();
         assert!(err.to_string().contains("bad.toml"), "{err}");
     }
 

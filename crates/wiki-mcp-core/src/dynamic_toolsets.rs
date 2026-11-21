@@ -202,8 +202,8 @@ pub fn list(args: &JsonObject, registry: &ToolRegistry) -> Result<String, ToolEr
     );
     if hidden_total > 0 {
         let hint = match registry.max_access() {
-            AccessLevel::Read => access_hint(AccessLevel::Write),
-            _ => access_hint(AccessLevel::Destructive),
+            AccessLevel::Read => access_hint(AccessLevel::Write, registry.local_files()),
+            _ => access_hint(AccessLevel::Destructive, registry.local_files()),
         };
         note.push_str(&format!(
             " `above_access_level` counts tools this server does not allow at its access \

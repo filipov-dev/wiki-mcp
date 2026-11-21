@@ -9,8 +9,7 @@
 # slim вместе с ним ставится ca-certificates: без корневых сертификатов системы
 # serve не создаёт HTTPS-клиент Wiki API. Сначала проверяется, что serve --http
 # без корневых сертификатов (если их нет) завершается понятной ошибкой, а не
-# паникой, а --allow-write сверх прав профиля (профиля нет: только чтение) —
-# ошибкой запуска. К Wiki API проверка не обращается.
+# паникой. К Wiki API проверка не обращается.
 set -eu
 
 log() { printf '%s\n' "$*" >&2; }
@@ -35,8 +34,6 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
-# Профили — во временном каталоге: без профиля сервер работает только на чтение.
-export WIKI_MCP_CONFIG_DIR="$WORK/config"
 
 log "==> serve --help описывает HTTP-режим"
 "$BIN" serve --help >"$WORK/help.out" 2>&1 || { cat "$WORK/help.out" >&2; die "serve --help"; }
@@ -45,7 +42,7 @@ for flag in --http --listen --allowed-host --allowed-origin --org-id --cloud-org
 done
 
 log "==> Флаги stdio-режима с --http — ошибка запуска"
-for extra in "--allow-path /tmp" "--status"; do
+for extra in "--profile x" "--allow-path /tmp" "--status"; do
   # shellcheck disable=SC2086
   if "$BIN" serve --http $extra >"$WORK/conflict.out" 2>&1; then
     die "serve --http $extra не завершился ошибкой"
@@ -53,14 +50,6 @@ for extra in "--allow-path /tmp" "--status"; do
   grep -q 'cannot be used with' "$WORK/conflict.out" \
     || { cat "$WORK/conflict.out" >&2; die "serve --http $extra: неожиданная ошибка"; }
 done
-
-log "==> serve --http --allow-write без профиля с правом записи — ошибка запуска"
-# Права HTTP-сервера, как и в stdio, берутся из профиля: флаги только сужают их.
-if timeout 20 "$BIN" serve --http --allow-write --listen "127.0.0.1:$PORT" >"$WORK/access.out" 2>&1; then
-  die "serve --http --allow-write запустился с профилем только для чтения"
-fi
-grep -q "allows only \`read\`" "$WORK/access.out" \
-  || { cat "$WORK/access.out" >&2; die "serve --http --allow-write: неожиданная ошибка"; }
 
 # Debian slim: корневых сертификатов нет — понятная ошибка вместо паники.
 if [ ! -e /etc/ssl/certs/ca-certificates.crt ]; then
