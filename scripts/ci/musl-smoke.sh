@@ -21,11 +21,15 @@
 #   - auth login --token-stdin --token-type iam заменяет токен и тип;
 #   - auth status --skip-check видит токен, тип и организацию, но не печатает
 #     токен;
-#   - serve --status с --allow-destructive без --allow-write показывает
-#     уровень destructive, тип токена, организацию и разрешённые каталоги;
-#   - serve отвечает на MCP initialize и tools/list через stdio: в режиме
-#     чтения нет пишущих инструментов, но есть api_request и api_search,
-#     с --allow-destructive есть пишущие и удаляющие;
+#   - serve отвечает на MCP initialize и tools/list через stdio: с профилем
+#     только для чтения нет пишущих инструментов, но есть api_request и
+#     api_search;
+#   - serve --status --allow-write с профилем только для чтения завершается
+#     ошибкой: флаги только сужают права профиля;
+#   - после правки profiles.toml (allow_destructive и allow_path) serve
+#     --status с --allow-destructive без --allow-write показывает уровень
+#     destructive, тип токена, организацию и разрешённые каталоги, а в MCP-сессии
+#     есть пишущие и удаляющие инструменты;
 #   - auth logout удаляет запись.
 # Токен и ID организации — фиктивные значения, к Wiki API скрипт не
 # обращается: MCP-сессия не вызывает инструменты.
@@ -222,23 +226,7 @@ grep -q "Org: *Yandex 360 \`$ORG_ID\`" "$WORK/status.out" \
 no_token "$WORK/status.out" "auth status"
 sed 's/^/    /' "$WORK/status.out" >&2
 
-log "==> serve --status --allow-destructive"
-"$BIN" serve --status --profile "$PROFILE" --allow-destructive --allow-path "$WORK" \
-  >"$WORK/serve-status.out" 2>&1 \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status завершился с ошибкой"; }
-no_panic "$WORK/serve-status.out" "serve --status"
-no_token "$WORK/serve-status.out" "serve --status"
-grep -q 'Access: *destructive (read, write and delete tools' "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал уровень destructive"; }
-grep -q 'Type: *Yandex Cloud IAM token' "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал тип токена"; }
-grep -q "Org: *Yandex 360 \`$ORG_ID\`" "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал организацию"; }
-grep -q '^Files: ' "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал разрешённые каталоги"; }
-sed 's/^/    /' "$WORK/serve-status.out" >&2
-
-log "==> serve: MCP initialize и tools/list (только чтение)"
+log "==> serve: MCP initialize и tools/list (профиль только для чтения)"
 mcp_session || true
 no_panic "$WORK/mcp.err" "serve"
 no_token "$WORK/mcp.out" "serve"
@@ -255,9 +243,45 @@ grep -q '"name":"get_page"' "$WORK/mcp.out" || die "в tools/list нет get_pag
 grep -q '"name":"api_search"' "$WORK/mcp.out" || die "в tools/list нет api_search"
 grep -q '"name":"api_request"' "$WORK/mcp.out" || die "в tools/list нет api_request"
 if grep -q '"readOnlyHint":false' "$WORK/mcp.out" || grep -q '"name":"create_page"' "$WORK/mcp.out"; then
-  die "в режиме чтения зарегистрированы пишущие инструменты"
+  die "с профилем только для чтения зарегистрированы пишущие инструменты"
 fi
 log "    tools/list: $(grep -o '"name":"[a-z0-9_]*"' "$WORK/mcp.out" | wc -l | tr -d ' ') инструментов"
+
+log "==> serve --status --allow-write сверх прав профиля: ожидается ошибка"
+if "$BIN" serve --status --profile "$PROFILE" --allow-write >"$WORK/serve-status.out" 2>&1; then
+  cat "$WORK/serve-status.out" >&2
+  die "serve --status принял --allow-write сверх прав профиля"
+fi
+no_panic "$WORK/serve-status.out" "serve --status --allow-write"
+grep -q "allows only \`read\`" "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status завершился без ожидаемой ошибки"; }
+
+log "==> Права профиля: destructive и каталог $WORK"
+# Уровень доступа и каталоги — настройки профиля; флаги serve только сужают их.
+awk -v dir="$WORK" '
+  $0 == "allow_write = false" { print "allow_write = true"; next }
+  $0 == "allow_destructive = false" { print "allow_destructive = true"; print "allow_path = [\"" dir "\"]"; next }
+  { print }
+' "$PROFILES" >"$WORK/profiles.toml"
+cat "$WORK/profiles.toml" >"$PROFILES"
+grep -q 'allow_destructive = true' "$PROFILES" || { cat "$PROFILES" >&2; die "профиль не получил уровень destructive"; }
+grep -qF "allow_path = [\"$WORK\"]" "$PROFILES" || { cat "$PROFILES" >&2; die "профиль не получил каталог"; }
+
+log "==> serve --status --allow-destructive"
+"$BIN" serve --status --profile "$PROFILE" --allow-destructive --allow-path "$WORK" \
+  >"$WORK/serve-status.out" 2>&1 \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status завершился с ошибкой"; }
+no_panic "$WORK/serve-status.out" "serve --status"
+no_token "$WORK/serve-status.out" "serve --status"
+grep -q 'Access: *destructive (read, write and delete tools' "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал уровень destructive"; }
+grep -q 'Type: *Yandex Cloud IAM token' "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал тип токена"; }
+grep -q "Org: *Yandex 360 \`$ORG_ID\`" "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал организацию"; }
+grep -q '^Files: ' "$WORK/serve-status.out" \
+  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал разрешённые каталоги"; }
+sed 's/^/    /' "$WORK/serve-status.out" >&2
 
 log "==> serve --allow-destructive: пишущие и удаляющие инструменты"
 mcp_session --allow-destructive || true
