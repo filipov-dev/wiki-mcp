@@ -210,7 +210,18 @@ function Invoke-Cargo([string[]]$CargoArgs) {
   $proc = [System.Diagnostics.Process]::Start($psi)
   if (-not $proc.WaitForExit($left * 1000)) {
     Write-Step "Time budget of $BudgetSeconds s is spent, stopping cargo (pid $($proc.Id))"
-    & taskkill.exe /T /F /PID $proc.Id 2>&1 | ForEach-Object { Write-Info ([string]$_) }
+    # taskkill пишет в stderr про процессы, которые уже завершаются; в Windows
+    # PowerShell 5.1 с ErrorActionPreference=Stop это стало бы ошибкой куба, а
+    # нехватка времени должна завершать куб успешно (следующий продолжит сборку).
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      & taskkill.exe /T /F /PID $proc.Id 2>&1 | ForEach-Object { Write-Info ([string]$_) }
+    } catch {
+      Write-Info "taskkill: $($_.Exception.Message)"
+    } finally {
+      $ErrorActionPreference = $saved
+    }
     $null = $proc.WaitForExit(60000)
     return $false
   }
