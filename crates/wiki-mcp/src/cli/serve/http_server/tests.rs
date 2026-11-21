@@ -1085,7 +1085,7 @@ async fn upload_url_needs_an_existing_page_and_write_access() {
         )
         .await;
     assert_eq!(result["isError"], true, "{result}");
-    assert!(result_text(&result).contains("--allow-write"), "{result}");
+    assert!(result_text(&result).contains("`write` access"), "{result}");
 }
 
 #[tokio::test]

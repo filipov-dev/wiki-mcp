@@ -15,9 +15,11 @@
 #     который пишет keyring (generic credential "<профиль>.dev.filipov.wiki-mcp",
 #     пароль в UTF-16); повторный login заменяет значение; auth status и serve
 #     --status видят токен и организацию и не печатают значение; serve отвечает
-#     на MCP initialize и tools/list через stdio (в режиме чтения без пишущих
-#     инструментов, с --allow-destructive — с ними); auth logout --forget удаляет
-#     запись и профиль.
+#     на MCP initialize и tools/list через stdio (с профилем только для чтения
+#     без пишущих инструментов; serve --status --allow-write сверх прав профиля
+#     завершается ошибкой; после правки allow_destructive в profiles.toml с
+#     --allow-destructive — с ними); auth logout --forget удаляет запись и
+#     профиль.
 #
 # Если у сеанса входа раннера нет хранилища учётных данных (служба или задача
 # планировщика без сохранённого пароля: CredWrite возвращает
@@ -425,16 +427,7 @@ try {
   Assert-Match $r 'Token:\s+stored in the system keychain' 'auth status'
   Assert-Match $r "Org:\s+Yandex 360 ``$OrgId``" 'auth status'
 
-  Write-Step 'serve --status --allow-destructive'
-  $r = Invoke-Bin @('serve', '--status', '--profile', $SmokeProfile, '--allow-destructive')
-  Assert-NoPanic $r 'serve --status'
-  Assert-NoToken $r 'serve --status'
-  if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.All); throw "serve --status: code $($r.Code)" }
-  Assert-Match $r 'Token:\s+stored' 'serve --status'
-  Assert-Match $r 'Access:\s+destructive \(read, write and delete tools' 'serve --status'
-  Assert-Match $r "Org:\s+Yandex 360 ``$OrgId``" 'serve --status'
-
-  Write-Step 'serve: MCP initialize and tools/list (read only)'
+  Write-Step 'serve: MCP initialize and tools/list (read-only profile)'
   $r = Invoke-McpSession
   Assert-NoPanic $r 'serve'
   Assert-NoToken $r 'serve'
@@ -444,8 +437,29 @@ try {
   foreach ($tool in 'api_search', 'api_request') {
     if ($r.Out -notmatch "`"name`":`"$tool`"") { throw "tools/list has no $tool" }
   }
-  if ($r.Out -match '"readOnlyHint":false' -or $r.Out -match '"name":"create_page"') { throw 'write tools are registered in read-only mode' }
+  if ($r.Out -match '"readOnlyHint":false' -or $r.Out -match '"name":"create_page"') { throw 'write tools are registered with a read-only profile' }
   Write-Info "tools/list: $(([regex]::Matches($r.Out, '"name":"[a-z0-9_]+"')).Count) tools"
+
+  Write-Step 'serve --status --allow-write beyond the profile: an error is expected'
+  $r = Invoke-Bin @('serve', '--status', '--profile', $SmokeProfile, '--allow-write')
+  Assert-NoPanic $r 'serve --status --allow-write'
+  if ($r.Code -eq 0) { [Console]::Error.WriteLine($r.All); throw 'serve --status accepted --allow-write beyond the profile' }
+  Assert-Match $r 'allows only `read`' 'serve --status --allow-write'
+
+  # Уровень доступа — настройка профиля: флаги serve только сужают его.
+  Write-Step 'Profile access: destructive'
+  $profiles = (Get-Content -Raw $ProfilesFile) -replace 'allow_write = false', 'allow_write = true' -replace 'allow_destructive = false', 'allow_destructive = true'
+  [IO.File]::WriteAllText($ProfilesFile, $profiles, (New-Object System.Text.UTF8Encoding $false))
+  if ((Get-Content -Raw $ProfilesFile) -notmatch 'allow_destructive = true') { throw 'the profile did not get the destructive access' }
+
+  Write-Step 'serve --status --allow-destructive'
+  $r = Invoke-Bin @('serve', '--status', '--profile', $SmokeProfile, '--allow-destructive')
+  Assert-NoPanic $r 'serve --status'
+  Assert-NoToken $r 'serve --status'
+  if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.All); throw "serve --status: code $($r.Code)" }
+  Assert-Match $r 'Token:\s+stored' 'serve --status'
+  Assert-Match $r 'Access:\s+destructive \(read, write and delete tools' 'serve --status'
+  Assert-Match $r "Org:\s+Yandex 360 ``$OrgId``" 'serve --status'
 
   Write-Step 'serve --allow-destructive: write and delete tools'
   $r = Invoke-McpSession @('--allow-destructive')

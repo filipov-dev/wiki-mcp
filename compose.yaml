@@ -10,8 +10,9 @@ services:
   wiki-mcp:
     build: .
     image: wiki-mcp:local
-    # Флаги serve: уровень доступа, наборы инструментов, организация и т. п. добавляйте
-    # сюда, например --allow-write, --toolsets pages,grids или --org-id <ID>.
+    # Флаги serve: наборы инструментов, организация и т. п. добавляйте сюда, например
+    # --toolsets pages,grids или --org-id <ID>. Уровень доступа задаётся в профиле
+    # (без него — только чтение): см. volumes и WIKI_MCP_CONFIG_DIR ниже.
     # --allowed-host wiki-mcp — для других контейнеров этой сети, которые обращаются
     # к серверу по имени сервиса (http://wiki-mcp:8767/mcp).
     command:
@@ -27,6 +28,10 @@ services:
       - "127.0.0.1:8767:8767"
     environment:
       RUST_LOG: warn
+      # Для записи: profiles.toml с allow_write = true в профиле default (docs/http.md).
+      # WIKI_MCP_CONFIG_DIR: /config
+    # volumes:
+    #   - ./wiki-mcp-config:/config:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

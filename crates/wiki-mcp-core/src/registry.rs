@@ -143,12 +143,11 @@ impl ToolRegistry {
                     tool.name.clone(),
                     format!(
                         "custom tool `{}` is disabled: it {} data in Wiki and the server runs \
-                         with {} access. Ask the user to restart the server with {} if this is \
-                         intended",
+                         with {} access. Ask the user to {} if this is intended",
                         tool.name,
                         access_verb(op.access),
                         access_name(options.max_access),
-                        access_flag(op.access),
+                        access_hint(op.access),
                     ),
                 );
             } else {
@@ -355,7 +354,7 @@ impl ToolRegistry {
                 "tool `{name}` is not available on this server: it reads or writes a local file, \
                  and this server runs on another machine (HTTP mode) and cannot access the \
                  agent's files. To attach a file from your machine, use `{upload}` (it needs \
-                 --allow-write); to download one, ask the user to do it in Wiki, or to use a \
+                 `write` access); to download one, ask the user to do it in Wiki, or to use a \
                  local (stdio) `wiki-mcp serve`",
                 upload = crate::CREATE_UPLOAD_URL_TOOL,
             ));
@@ -371,10 +370,10 @@ impl ToolRegistry {
         if !self.max_access.allows(access) {
             return Some(format!(
                 "tool `{name}` is disabled: it {} data in Wiki and the server runs with {} \
-                 access. Ask the user to restart the server with {} if this change is intended",
+                 access. Ask the user to {} if this change is intended",
                 access_verb(access),
                 access_name(self.max_access),
-                access_flag(access),
+                access_hint(access),
             ));
         }
         if !self.toolset_enabled(toolset) {
@@ -536,13 +535,26 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Флаг сервера, который включает уровень доступа `access`.
-pub fn access_flag(access: AccessLevel) -> &'static str {
+/// Что пользователь делает, чтобы включить уровень `access`: права — настройка профиля
+/// сервера (флаги запуска их только сужают), на macOS повышение ещё и одобряется Touch ID.
+/// Фраза продолжает «Ask the user to …».
+pub fn access_hint(access: AccessLevel) -> String {
     match access {
-        AccessLevel::Read => "no extra flag",
-        AccessLevel::Write => "--allow-write",
-        AccessLevel::Destructive => "--allow-destructive",
+        AccessLevel::Read => "keep the read-only access".to_owned(),
+        level => format!(
+            "allow `{}` access for the server's profile with `wiki-mcp ui` and restart the \
+             server",
+            access_name(level)
+        ),
     }
+}
+
+/// Короткое название недостающего уровня для `enable_with` в `api_search`.
+pub fn access_requirement(access: AccessLevel) -> String {
+    format!(
+        "`{}` access for the server's profile (`wiki-mcp ui`)",
+        access_name(access)
+    )
 }
 
 #[cfg(test)]
@@ -742,18 +754,19 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_reasons_name_the_flag() {
+    fn unavailable_reasons_name_the_access() {
         let read = ToolRegistry::new(&options(AccessLevel::Read, None)).unwrap();
         let reason = read.unavailable_reason("create_page").unwrap();
-        assert!(reason.contains("--allow-write"), "{reason}");
+        assert!(reason.contains("`write` access"), "{reason}");
+        assert!(reason.contains("wiki-mcp ui"), "{reason}");
         let reason = read.unavailable_reason("delete_page").unwrap();
-        assert!(reason.contains("--allow-destructive"), "{reason}");
+        assert!(reason.contains("`destructive` access"), "{reason}");
         assert!(read.unavailable_reason("get_page").is_none());
         assert!(read.unavailable_reason("no_such_tool").is_none());
 
         let write = ToolRegistry::new(&options(AccessLevel::Write, None)).unwrap();
         let reason = write.unavailable_reason("delete_page").unwrap();
-        assert!(reason.contains("--allow-destructive") && reason.contains("write access"));
+        assert!(reason.contains("`destructive` access") && reason.contains("write access"));
 
         let destructive = ToolRegistry::new(&options(AccessLevel::Destructive, None)).unwrap();
         let reason = destructive
@@ -768,7 +781,7 @@ mod tests {
         let read = ToolRegistry::new(&options(AccessLevel::Read, None)).unwrap();
         assert!(read.get(UPLOAD_ATTACHMENT_TOOL).is_none());
         let reason = read.unavailable_reason(UPLOAD_ATTACHMENT_TOOL).unwrap();
-        assert!(reason.contains("--allow-write"), "{reason}");
+        assert!(reason.contains("`write` access"), "{reason}");
         let wait = read.get(WAIT_FOR_OPERATION_TOOL).unwrap();
         assert_eq!(wait.access, AccessLevel::Read);
         assert!(matches!(wait.kind, ToolKind::Composite(_)));
