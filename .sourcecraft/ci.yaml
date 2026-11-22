@@ -44,44 +44,59 @@
 # Перед первым релизом подпись и нотаризацию проверяет ручной sign-check.
 #   release-source   тег = версия workspace; код релиза -> публичный репозиторий
 #                    filipov-dev/wiki-mcp (scripts/release/sync-public.sh,
-#                    белый список и проверки — export-public.sh);
-#                    черновик релиза там же (publish-release.sh --prepare).
+#                    белый список и проверки — export-public.sh), затем его копия
+#                    на GitHub github.com/filipov-dev/wiki-mcp: ветка main и все
+#                    теги, без force (scripts/release/sync-github.sh); черновики
+#                    релиза в обоих местах (publish-release.sh --prepare,
+#                    github-release.sh --prepare).
 #   release-linux-x86_64, release-linux-aarch64, release-macos,
 #   release-windows-x86_64 (needs: release-source)
 #                    сборка (Linux — статическая, musl, cargo-zigbuild:
 #                    scripts/release/musl-build.sh), архив
 #                    wiki-mcp-<tag>-<platform>.tar.gz и его загрузка
-#                    в черновик; macOS — с подписью Developer ID и
-#                    нотаризацией; Windows — нативная MSVC-сборка со статическим
-#                    CRT, без подписи кода, архив wiki-mcp-<tag>-windows-x86_64.zip
+#                    в черновик на GitHub (github-release.sh --no-publish); macOS —
+#                    с подписью Developer ID и нотаризацией; Windows — нативная
+#                    MSVC-сборка со статическим CRT, без подписи кода, архив
+#                    wiki-mcp-<tag>-windows-x86_64.zip
 #                    (scripts/ci/windows-build.ps1, scripts/release/windows-package.ps1,
-#                    загрузка — scripts/release/windows-upload.ps1). SHA-256
-#                    архива — в outputs задачи.
+#                    загрузка — scripts/release/windows-upload.ps1). macOS и Windows
+#                    сначала проверяют, что GitHub доступен (scripts/ci/github-reach.sh),
+#                    чтобы не собирать впустую. SHA-256 архива — в outputs задачи.
 #   release-publish  (needs: четыре сборки) SHA256SUMS из outputs, проверка ассетов,
-#                    описание и публикация релиза.
+#                    описание и публикация релиза на GitHub, затем релиз в
+#                    SourceCraft: только SHA256SUMS и описание со ссылками на архивы
+#                    GitHub. Архивов в SourceCraft нет: квота организации на
+#                    вложения публичных релизов — 1 ГиБ на все серверы.
 #   release-tap      (needs: release-publish) формула Formula/wiki-mcp.rb в
 #                    публичном tap filipov-dev/homebrew-tap (scripts/release/update-tap.sh):
-#                    ссылки на архивы — постоянные адреса вложений сайта; перед
+#                    ссылки на архивы — адреса вложений релиза GitHub; перед
 #                    коммитом каждый архив скачивается без токена и сверяется с
 #                    SHA256SUMS. Tap общий с другими инструментами: другие файлы
 #                    не трогаются, README.md создаётся, только если его нет. Затем
-#                    установочный скрипт: ветка install публичного репозитория
-#                    filipov-dev/wiki-mcp, в ней только install.sh со
+#                    установочный скрипт: ветка install на GitHub и в публичном
+#                    репозитории SourceCraft, в ней только install.sh со
 #                    встроенным списком релизов (scripts/release/update-installer.sh,
 #                    адреса и суммы — из update-tap.sh --assets-out). Пользователь
 #                    берёт его по постоянному анонимному адресу tar.gz ветки:
-#                    curl -fsSL https://codeload.sourcecraft.tech/filipov-dev/wiki-mcp/tarball/refs/heads/install | tar -xzO | sh
+#                    curl -fsSL https://codeload.github.com/filipov-dev/wiki-mcp/tar.gz/refs/heads/install | tar -xzO | sh
+#                    (старый адрес codeload.sourcecraft.tech продолжает работать).
 # Homebrew и install.sh Windows не касаются: Windows-архив есть только в релизе
 # и в SHA256SUMS. Архивы между задачами не передаются:
 # артефакты SourceCraft CI только хранятся для скачивания, а outputs задач
 # ограничены 1 МБ. Поэтому каждая сборка сама грузит свой архив в черновик,
 # а в задачу публикации приходят только суммы.
-# Секрет PUBLIC_REPO_TOKEN — персональный токен с ролью maintainer только на
-# репозиториях filipov-dev/wiki-mcp и filipov-dev/homebrew-tap: push кода
-# и тега (sync-public.sh), релизы (роль developer создавать релизы не может),
-# push формулы в tap и чтение релиза через API (update-tap.sh, переменная
-# TAP_REPO_TOKEN), push ветки install (update-installer.sh). Чтобы выдать tap
-# отдельный токен, достаточно поменять секрет в кубе update-tap.
+# Секрет PUBLIC_REPO_TOKEN — персональный токен SourceCraft с ролью maintainer
+# только на репозиториях filipov-dev/wiki-mcp и filipov-dev/homebrew-tap: push
+# кода и тега (sync-public.sh), релизы (роль developer создавать релизы не
+# может), push формулы в tap (update-tap.sh, переменная TAP_REPO_TOKEN), push
+# ветки install в SourceCraft (update-installer.sh). Чтобы выдать tap отдельный
+# токен, достаточно поменять секрет в кубе update-tap.
+# Секрет GITHUB_RELEASE_TOKEN — fine-grained токен GitHub с правом Contents: read
+# and write только на репозитории серверов в организации filipov-dev: push копии
+# (sync-github.sh), релизы и загрузка архивов (github-release.sh,
+# windows-upload.ps1), push ветки install на GitHub, чтение релиза (update-tap.sh,
+# latest-tag.sh). Перенос архивов релизов, выпущенных до GitHub, —
+# scripts/release/migrate-release.sh, вручную, по одному тегу.
 #
 # tap-sync: ручное обновление формулы в tap и ветки install для последнего
 # опубликованного релиза скриптами из main, без пересборки релиза (например,
@@ -162,12 +177,22 @@ workflows:
               PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
             script:
               - bash scripts/release/sync-public.sh "$SOURCECRAFT_COMMIT_REF_NAME"
+          - name: sync-github
+            image: docker.io/library/buildpack-deps:bookworm-scm
+            env:
+              CI: "true"
+              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+            script:
+              - bash scripts/release/sync-github.sh "$SOURCECRAFT_COMMIT_REF_NAME"
           - name: prepare-release-draft
             image: docker.io/library/buildpack-deps:bookworm-scm
             env:
               CI: "true"
               PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
             script:
+              - bash scripts/release/github-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" --prepare
               - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" --prepare
 
       - name: release-linux-x86_64
@@ -181,10 +206,10 @@ workflows:
             env:
               CI: "true"
               CARGO_TERM_COLOR: never
-              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
             script:
               - bash scripts/release/linux-build.sh "$SOURCECRAFT_COMMIT_REF_NAME" x86_64 target/dist-linux-x86_64
-              - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-linux-x86_64 --no-publish
+              - bash scripts/release/github-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-linux-x86_64 --no-publish
 
       - name: release-linux-aarch64
         runs_on: [ "self-hosted", "fast" ]
@@ -198,10 +223,10 @@ workflows:
             env:
               CI: "true"
               CARGO_TERM_COLOR: never
-              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
             script:
               - bash scripts/release/linux-build.sh "$SOURCECRAFT_COMMIT_REF_NAME" aarch64 target/dist-linux-aarch64
-              - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-linux-aarch64 --no-publish
+              - bash scripts/release/github-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-linux-aarch64 --no-publish
 
       - name: release-macos
         needs: [release-source]
@@ -216,6 +241,7 @@ workflows:
               # Релизный бинарник без символов; подпись ставится после strip.
               CARGO_PROFILE_RELEASE_STRIP: symbols
             script:
+              - bash scripts/ci/github-reach.sh
               - bash scripts/ci/macos-build.sh
           # Нативные кубы одной задачи работают в общем окружении раннера:
           # бинарник из предыдущего куба остаётся на месте.
@@ -232,18 +258,19 @@ workflows:
           - name: package-and-upload
             env:
               CI: "true"
-              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
             script:
               # На self-hosted раннере может остаться каталог прошлого запуска.
               - rm -rf target/dist-macos
               - bash scripts/release/package.sh "$SOURCECRAFT_COMMIT_REF_NAME" macos-universal target/universal-apple-darwin/release/wiki-mcp target/dist-macos
-              - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-macos --no-publish
+              - bash scripts/release/github-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-macos --no-publish
 
       # Нативная сборка на Windows-раннере (MSVC, статический CRT). Строки script
       # выполняет bash из Git for Windows, поэтому каждая — вызов powershell с
       # файлом; тег скрипты берут из SOURCECRAFT_COMMIT_REF_NAME сами. Bash-скрипты
-      # публикации здесь не подходят (нет jq), загрузку в черновик делает
-      # windows-upload.ps1. Подписи кода для Windows нет. Сборка разбита на два
+      # публикации здесь не подходят (нет jq), загрузку в черновик на GitHub делает
+      # windows-upload.ps1. Проверка доступа к GitHub — bash-скрипт (curl есть в
+      # Git for Windows), до сборки. Подписи кода для Windows нет. Сборка разбита на два
       # куба из-за лимита куба (см. задачу windows-check в verify).
       - name: release-windows-x86_64
         needs: [release-source]
@@ -256,6 +283,7 @@ workflows:
               CI: "true"
               CARGO_TERM_COLOR: never
             script:
+              - bash scripts/ci/github-reach.sh
               - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050
           - name: build-2
             env:
@@ -269,7 +297,7 @@ workflows:
           - name: package-and-upload
             env:
               CI: "true"
-              PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
             script:
               - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/release/windows-package.ps1 -Binary target/x86_64-pc-windows-msvc/release/wiki-mcp.exe -OutDir target/dist-windows
               - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/release/windows-upload.ps1 -File target/dist-windows
@@ -283,12 +311,15 @@ workflows:
             env:
               CI: "true"
               PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
               SHA256_LINUX_X86_64: ${{ tasks.release-linux-x86_64.outputs.SHA256 }}
               SHA256_LINUX_AARCH64: ${{ tasks.release-linux-aarch64.outputs.SHA256 }}
               SHA256_MACOS_UNIVERSAL: ${{ tasks.release-macos.outputs.SHA256 }}
               SHA256_WINDOWS_X86_64: ${{ tasks.release-windows-x86_64.outputs.SHA256 }}
             script:
               - bash scripts/release/write-checksums.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-sums "linux-x86_64=$SHA256_LINUX_X86_64" "linux-aarch64=$SHA256_LINUX_AARCH64" "macos-universal=$SHA256_MACOS_UNIVERSAL" "windows-x86_64=$SHA256_WINDOWS_X86_64"
+              # Сначала GitHub: описание релиза в SourceCraft ссылается на его архивы.
+              - bash scripts/release/github-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-sums
               - bash scripts/release/publish-release.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/dist-sums
 
       # Релиз к этому моменту опубликован, сбой здесь его не откатывает.
@@ -304,16 +335,20 @@ workflows:
             env:
               CI: "true"
               TAP_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
             script:
               - bash scripts/release/update-tap.sh "$SOURCECRAFT_COMMIT_REF_NAME" --assets-out target/release-assets/assets.txt
-          # Адреса архивов — из предыдущего куба (общий рабочий каталог).
+          # Адреса архивов — из предыдущего куба (общий рабочий каталог). Ветка
+          # install — на GitHub и в SourceCraft, каждая со своим токеном.
           - name: update-installer
             image: docker.io/library/buildpack-deps:bookworm-scm
             env:
               CI: "true"
               PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
             script:
-              - bash scripts/release/update-installer.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/release-assets/assets.txt
+              - INSTALL_REPO_URL=https://github.com/filipov-dev/wiki-mcp.git INSTALL_REPO_TOKEN="$GITHUB_RELEASE_TOKEN" bash scripts/release/update-installer.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/release-assets/assets.txt
+              - INSTALL_REPO_TOKEN="$PUBLIC_REPO_TOKEN" bash scripts/release/update-installer.sh "$SOURCECRAFT_COMMIT_REF_NAME" target/release-assets/assets.txt
 
   sign-check:
     settings:
@@ -332,12 +367,14 @@ workflows:
               CI: "true"
               TAP_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
               PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+              GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
             script:
               - DEBIAN_FRONTEND=noninteractive apt-get update -qq
               - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends jq >/dev/null
               - TAG="$(bash scripts/release/latest-tag.sh)"
               - bash scripts/release/update-tap.sh "$TAG" --assets-out target/release-assets/assets.txt
-              - bash scripts/release/update-installer.sh "$TAG" target/release-assets/assets.txt
+              - INSTALL_REPO_URL=https://github.com/filipov-dev/wiki-mcp.git INSTALL_REPO_TOKEN="$GITHUB_RELEASE_TOKEN" bash scripts/release/update-installer.sh "$TAG" target/release-assets/assets.txt
+              - INSTALL_REPO_TOKEN="$PUBLIC_REPO_TOKEN" bash scripts/release/update-installer.sh "$TAG" target/release-assets/assets.txt
 
   spec-drift:
     tasks:

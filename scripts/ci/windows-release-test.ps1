@@ -6,12 +6,12 @@
 #      строка SHA256=<сумма> в SOURCECRAFT_OUTPUT, распакованный бинарник
 #      запускается.
 #   2. scripts/release/windows-upload.ps1 -DryRun без токена.
-#   3. scripts/release/windows-upload.ps1 против локальной заглушки API.
+#   3. scripts/release/windows-upload.ps1 против локальной заглушки API GitHub.
 #      Заглушка — TcpListener на 127.0.0.1 в фоновом задании (HttpListener без
-#      прав администратора требует резервирования URL). Она отвечает черновиком
-#      релиза на GET и принимает multipart POST вложения, а скрипт проверяет,
-#      что запросы пришли с заголовком Authorization, полями name и file и
-#      содержимым архива.
+#      прав администратора требует резервирования URL). Она отвечает списком
+#      релизов с черновиком на GET и принимает POST ассета, а скрипт проверяет,
+#      что запросы пришли с заголовками Authorization и User-Agent, ассет — с
+#      типом application/zip, а тело — ровно содержимое архива.
 [CmdletBinding()]
 param([Parameter(Mandatory = $true)][string]$Binary)
 
@@ -83,11 +83,12 @@ if ($LASTEXITCODE -ne 0 -or "$reported" -cne "wiki-mcp $version") { throw "unpac
 Write-Step "$name ok: $sum, unpacked binary reports '$reported'"
 
 # --- Загрузка: -DryRun ---------------------------------------------------------
-$savedToken = $env:PUBLIC_REPO_TOKEN
-$savedBase = $env:RELEASE_API_BASE
-$env:PUBLIC_REPO_TOKEN = $null
+$savedToken = $env:GITHUB_RELEASE_TOKEN
+$savedApi = $env:GITHUB_API_BASE
+$savedUploads = $env:GITHUB_UPLOADS_BASE
+$env:GITHUB_RELEASE_TOKEN = $null
 Invoke-Script (Join-Path $Root 'scripts\release\windows-upload.ps1') @('-Tag', $Tag, '-File', $Zip, '-DryRun') | Out-Null
-$env:PUBLIC_REPO_TOKEN = $savedToken
+$env:GITHUB_RELEASE_TOKEN = $savedToken
 
 # --- Загрузка в заглушку API ----------------------------------------------------
 $stub = Start-Job -ArgumentList $Work, $Tag, $name -ScriptBlock {
@@ -132,15 +133,16 @@ $stub = Start-Job -ArgumentList $Work, $Tag, $name -ScriptBlock {
         [IO.File]::WriteAllText((Join-Path $Dir "request$i.head"), $headText)
         [IO.File]::WriteAllBytes((Join-Path $Dir "request$i.body"), $body)
         $requestLine = ($headText -split "`r`n")[0]
-        if ($requestLine -ceq "GET /repos/filipov-dev/wiki-mcp/releases/tag/$Tag HTTP/1.1") {
+        if ($requestLine -ceq "GET /repos/filipov-dev/wiki-mcp/releases?per_page=100&page=1 HTTP/1.1") {
           $status = '200 OK'
-          $json = '{"tag":"' + $Tag + '","status":"draft","assets":[{"name":"other-asset.tar.gz"}]}'
-        } elseif ($requestLine -ceq "POST /repos/filipov-dev/wiki-mcp/releases/tag/$Tag/attachments HTTP/1.1") {
+          $json = '[{"id":1,"tag_name":"v0.0.1","draft":false,"assets":[]},' +
+            '{"id":7,"tag_name":"' + $Tag + '","draft":true,"assets":[{"name":"other-asset.tar.gz"}]}]'
+        } elseif ($requestLine -ceq "POST /repos/filipov-dev/wiki-mcp/releases/7/assets?name=$Name HTTP/1.1") {
           $status = '201 Created'
-          $json = '{"name":"' + $Name + '","link":"https://example.invalid/attachments/1"}'
+          $json = '{"name":"' + $Name + '","size":' + $length + ',"state":"uploaded"}'
         } else {
           $status = '404 Not Found'
-          $json = '{"error_code":"NOT_FOUND","message":"unexpected request"}'
+          $json = '{"message":"unexpected request"}'
         }
         $payload = [Text.Encoding]::UTF8.GetBytes($json)
         $resp = [Text.Encoding]::ASCII.GetBytes(
@@ -167,8 +169,9 @@ try {
   $port = [int](Get-Content -Raw $portFile)
 
   Write-Step "windows-upload.ps1 against the stub on 127.0.0.1:$port"
-  $env:PUBLIC_REPO_TOKEN = $dummyToken
-  $env:RELEASE_API_BASE = "http://127.0.0.1:$port"
+  $env:GITHUB_RELEASE_TOKEN = $dummyToken
+  $env:GITHUB_API_BASE = "http://127.0.0.1:$port"
+  $env:GITHUB_UPLOADS_BASE = "http://127.0.0.1:$port"
   # Как в задаче release-windows-x86_64: тег из окружения, -File — каталог с архивом.
   $env:SOURCECRAFT_COMMIT_REF_NAME = $Tag
   Invoke-Script (Join-Path $Root 'scripts\release\windows-upload.ps1') @('-File', (Join-Path $Work 'dist')) | Out-Null
@@ -182,24 +185,20 @@ try {
   foreach ($h in $get, $post) {
     if ($h -notmatch "(?m)^Authorization: Bearer $dummyToken\r?$") { throw "request without the Authorization header:`n$h" }
   }
-  if ($post -notmatch '(?im)^Content-Type: multipart/form-data; boundary=') { throw "POST is not multipart:`n$post" }
-
+  foreach ($h in $get, $post) {
+    if ($h -notmatch '(?im)^User-Agent: \S') { throw "request without User-Agent (GitHub answers 403):`n$h" }
+  }
+  if ($post -notmatch '(?im)^Content-Type: application/zip\r?$') { throw "POST is not application/zip:`n$post" }
   $body = [IO.File]::ReadAllBytes((Join-Path $Work 'request2.body'))
-  $text = [Text.Encoding]::GetEncoding(28591).GetString($body)
-  if ($text -notmatch "Content-Disposition: form-data; name=`"name`"\r\n(?:[^\r\n]+\r\n)*\r\n$([regex]::Escape($name))\r\n") {
-    throw 'multipart field name is missing or wrong'
-  }
-  if ($text -notmatch "Content-Disposition: form-data; name=`"file`"; filename=`"$([regex]::Escape($name))`"") {
-    throw 'multipart field file is missing or wrong'
-  }
-  if ($text -notmatch '(?i)Content-Type: application/zip') { throw 'multipart file part is not application/zip' }
   $zipBytes = [IO.File]::ReadAllBytes($Zip)
-  $zipText = [Text.Encoding]::GetEncoding(28591).GetString($zipBytes)
-  if ($text.IndexOf($zipText, [StringComparison]::Ordinal) -lt 0) { throw 'the archive bytes are not in the multipart body' }
-  Write-Step 'Upload request is correct: Authorization header, name and file fields, archive bytes'
+  if ($body.Length -ne $zipBytes.Length -or [Convert]::ToBase64String($body) -cne [Convert]::ToBase64String($zipBytes)) {
+    throw 'the request body is not the archive'
+  }
+  Write-Step 'Upload request is correct: Authorization and User-Agent headers, application/zip, archive bytes'
 } finally {
-  $env:PUBLIC_REPO_TOKEN = $savedToken
-  $env:RELEASE_API_BASE = $savedBase
+  $env:GITHUB_RELEASE_TOKEN = $savedToken
+  $env:GITHUB_API_BASE = $savedApi
+  $env:GITHUB_UPLOADS_BASE = $savedUploads
   $env:SOURCECRAFT_COMMIT_REF_NAME = $savedRef
   Stop-Job $stub -ErrorAction SilentlyContinue
   Remove-Job $stub -Force -ErrorAction SilentlyContinue

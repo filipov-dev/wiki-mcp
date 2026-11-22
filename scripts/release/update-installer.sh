@@ -7,10 +7,17 @@
 # "<имя ассета> <sha256 или -> <адрес>" для трёх архивов релиза и SHA256SUMS;
 # адреса уже проверены (скачаны без токена и сверены с SHA256SUMS).
 #
+# Ветка ведётся в двух местах: на GitHub (основной адрес установки, туда же
+# ведут ссылки на архивы) и в публичном репозитории SourceCraft (старый адрес
+# установки продолжает работать). CI запускает скрипт для каждого с
+# INSTALL_REPO_URL и INSTALL_REPO_TOKEN. Строки списка релизов одинаковые:
+# адреса архивов — на GitHub.
+#
 # Зачем отдельная ветка. Сырые файлы публичного репозитория SourceCraft отдаёт
 # анонимно только по полному SHA коммита (raw.sourcecraft.tech/raw/<org>/<repo>/<sha>/<путь>),
 # постоянного адреса «файл в ветке» нет. Постоянный анонимный адрес есть
-# у tar.gz ветки: https://codeload.sourcecraft.tech/<org>/<repo>/tarball/refs/heads/<ветка>.
+# у tar.gz ветки: https://codeload.sourcecraft.tech/<org>/<repo>/tarball/refs/heads/<ветка>
+# (у GitHub — https://codeload.github.com/<org>/<repo>/tar.gz/refs/heads/<ветка>).
 # Поэтому в публичном репозитории ведётся ветка install, где лежит ровно один
 # файл — install.sh со встроенным списком релизов. Тогда
 #   curl -fsSL <tarball ветки> | tar -xzO | sh
@@ -34,8 +41,10 @@
 #   INSTALL_REPO_URL     репозиторий (по умолчанию https://git.sourcecraft.dev/filipov-dev/wiki-mcp.git;
 #                        для проверки — путь к локальному bare-репозиторию)
 #   INSTALL_REPO_BRANCH  ветка (по умолчанию install)
-#   PUBLIC_REPO_TOKEN    персональный токен SourceCraft для push; git получает
-#                        его только через GIT_ASKPASS (как в sync-public.sh)
+#   INSTALL_REPO_TOKEN   токен для push: SourceCraft (персональный токен) или GitHub
+#                        (fine-grained, Contents: read and write); если не задан —
+#                        PUBLIC_REPO_TOKEN. git получает его только через
+#                        GIT_ASKPASS (как в sync-public.sh)
 #   RELEASE_AUTHOR_NAME / RELEASE_AUTHOR_EMAIL  автор коммита
 set +x
 set -euo pipefail
@@ -126,23 +135,30 @@ done
 # --- Аутентификация git (как в sync-public.sh) -------------------------------------
 export GIT_TERMINAL_PROMPT=0
 if printf '%s' "$INSTALL_REPO_URL" | grep -Eq '^[a-z]+://[^/@]*:[^/@]*@'; then
-  die "INSTALL_REPO_URL не должен содержать пароль или токен; используйте PUBLIC_REPO_TOKEN"
+  die "INSTALL_REPO_URL не должен содержать пароль или токен; используйте INSTALL_REPO_TOKEN"
 fi
 case "$INSTALL_REPO_URL" in
   https://*)
-    if [ -n "${PUBLIC_REPO_TOKEN:-}" ]; then
+    INSTALL_REPO_TOKEN="${INSTALL_REPO_TOKEN:-${PUBLIC_REPO_TOKEN:-}}"
+    if [ -n "$INSTALL_REPO_TOKEN" ]; then
+      # GitHub принимает токен как пароль с именем x-access-token, SourceCraft —
+      # при любом имени.
+      case "$INSTALL_REPO_URL" in
+        https://github.com/*) INSTALL_REPO_USER=x-access-token ;;
+        *) INSTALL_REPO_USER=release-bot ;;
+      esac
       cat >"$WORK/askpass.sh" <<'ASKPASS'
 #!/bin/sh
 case "$1" in
-  Username*) printf '%s\n' "release-bot" ;;
-  *) printf '%s\n' "$PUBLIC_REPO_TOKEN" ;;
+  Username*) printf '%s\n' "$INSTALL_REPO_USER" ;;
+  *) printf '%s\n' "$INSTALL_REPO_TOKEN" ;;
 esac
 ASKPASS
       chmod 0700 "$WORK/askpass.sh"
       export GIT_ASKPASS="$WORK/askpass.sh"
-      export PUBLIC_REPO_TOKEN
+      export INSTALL_REPO_TOKEN INSTALL_REPO_USER
     elif [ "$DRY_RUN" -eq 0 ]; then
-      die "для push в $INSTALL_REPO_URL нужен PUBLIC_REPO_TOKEN"
+      die "для push в $INSTALL_REPO_URL нужен INSTALL_REPO_TOKEN"
     fi
     ;;
 esac
