@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# Релиз с бинарниками в публичном репозитории через SourceCraft REST API.
+# Релиз в публичном репозитории SourceCraft через SourceCraft REST API.
 #
 #   scripts/release/publish-release.sh <tag> --prepare [--dry-run]
-#   scripts/release/publish-release.sh <tag> <assets-dir> [--no-publish] [--dry-run]
+#   scripts/release/publish-release.sh <tag> <assets-dir> [--dry-run]
 #
+# Архивов в релизе SourceCraft нет: у организации общая квота на вложения
+# публичных релизов, её хватало на пару релизов. Архивы лежат в релизе на
+# GitHub (github-release.sh), а здесь — тот же тег, заголовок, описание со
+# ссылками на релиз GitHub и прямыми ссылками на архивы, и файл SHA256SUMS.
 # Тег <tag> к этому моменту уже должен быть в публичном репозитории
 # (его ставит sync-public.sh). Режимы:
 #
 #   --prepare      начало релиза в CI. Опубликованный релиз — выход 0 без изменений.
 #                  Черновик от прошлого неудачного запуска удаляется и создаётся
-#                  заново: суммы в SHA256SUMS приходят из сборок текущего запуска
-#                  и должны описывать именно загруженные ими файлы.
-#   <assets-dir>   загружает в черновик файлы каталога, которых ещё нет среди
-#                  ассетов, затем публикует релиз. Опубликованный релиз — выход 0.
-#                  Если релиза нет, создаёт черновик. Если в каталоге есть SHA256SUMS,
-#                  перед публикацией проверяет, что все перечисленные в нём файлы
-#                  загружены, и вставляет суммы в описание релиза.
-#   --no-publish   только загрузка (задачи сборки в CI). Черновик должен уже
-#                  существовать; ассет с тем же именем — ошибка: значит, задачу
-#                  перезапустили отдельно, и её сумма разойдётся с файлом в релизе.
-#                  Нужно перезапустить весь workflow — --prepare пересоздаст черновик.
+#                  заново.
+#   <assets-dir>   загружает в черновик файлы каталога (в CI — только SHA256SUMS),
+#                  которых ещё нет среди ассетов, затем публикует релиз.
+#                  Опубликованный релиз — выход 0. Если релиза нет, создаёт черновик.
+#                  Если в каталоге есть SHA256SUMS, описание строится по нему
+#                  (release-notes.sh --links): к этому моменту релиз на GitHub
+#                  уже опубликован, и ссылки в описании рабочие.
 #   --dry-run      изменяющие запросы не выполняются, а печатаются. GET-запросы
 #                  выполняются, если задан PUBLIC_REPO_TOKEN; без токена считается,
 #                  что релиза ещё нет.
@@ -31,6 +31,10 @@
 #                      с правами 600: в аргументах процессов, URL и логе его нет.
 #   PUBLIC_REPO        <org>/<repo> публичного репозитория (по умолчанию
 #                      filipov-dev/wiki-mcp).
+#   GITHUB_REPO        <org>/<repo> копии на GitHub, куда ведут ссылки (по умолчанию
+#                      filipov-dev/wiki-mcp).
+#   GITHUB_API_BASE    задан (локальная заглушка в проверках) — не проверять, что
+#                      релиз на GitHub опубликован.
 #   RELEASE_API_BASE   адрес API (по умолчанию https://api.sourcecraft.tech).
 #                      Для проверки можно указать локальную заглушку
 #                      http://127.0.0.1:<порт>; другие адреса запрещены, чтобы токен
@@ -43,7 +47,7 @@ log() { printf '%s\n' "$*" >&2; }
 die() { log "ОШИБКА: $*"; exit 1; }
 usage() {
   log "usage: $0 <tag> --prepare [--dry-run]"
-  log "       $0 <tag> <assets-dir> [--no-publish] [--dry-run]"
+  log "       $0 <tag> <assets-dir> [--dry-run]"
   exit 2
 }
 
@@ -52,12 +56,10 @@ TAG="$1"
 shift
 MODE=""
 ASSETS_DIR=""
-NO_PUBLISH=0
 DRY_RUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --prepare) MODE=prepare; shift ;;
-    --no-publish) NO_PUBLISH=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -*) usage ;;
     *)
@@ -68,7 +70,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ "$MODE" = prepare ]; then
-  [ -z "$ASSETS_DIR" ] && [ "$NO_PUBLISH" -eq 0 ] || usage
+  [ -z "$ASSETS_DIR" ] || usage
 else
   [ -n "$ASSETS_DIR" ] || usage
   [ -d "$ASSETS_DIR" ] || die "каталог не найден: $ASSETS_DIR"
@@ -89,6 +91,11 @@ case "$API_BASE" in
   http://127.0.0.1:[0-9]* | http://localhost:[0-9]*) CURL_PROTO="=http" ;;
   *) die "RELEASE_API_BASE: допустимы https://api.sourcecraft.tech и локальная заглушка http://127.0.0.1:<порт>" ;;
 esac
+GITHUB_REPO="${GITHUB_REPO:-filipov-dev/wiki-mcp}"
+printf '%s' "$GITHUB_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' \
+  || die "GITHUB_REPO должен быть вида <org>/<repo>"
+GITHUB_RELEASE_URL="https://github.com/$GITHUB_REPO/releases/tag/$TAG"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 RELEASE_PATH="/repos/$PUBLIC_REPO/releases"
 TAG_PATH="$RELEASE_PATH/tag/$TAG"
 
@@ -128,7 +135,8 @@ api() {
   shift 3
   local retry=()
   # Повторяем только чтение: повтор POST мог бы загрузить ассет дважды.
-  [ "$method" = GET ] && retry=(--retry 3 --retry-delay 2)
+  # --retry-all-errors нужен, чтобы повторялся и обрыв соединения (код 7).
+  [ "$method" = GET ] && retry=(--retry 5 --retry-delay 5 --retry-all-errors)
   curl --proto "$CURL_PROTO" -sS -X "$method" \
     --connect-timeout 20 --max-time 900 ${retry[@]+"${retry[@]}"} \
     -H 'Accept: application/json' ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
@@ -189,7 +197,7 @@ has_asset() { printf '%s\n' "$ASSETS" | grep -Fxq -- "$1"; }
 create_draft() {
   local body
   body="$(jq -cn --arg tag "$TAG" --arg title "wiki-mcp $TAG" \
-    --arg notes "Release $TAG. Binaries are being uploaded." \
+    --arg notes "Release $TAG. Binaries: $GITHUB_RELEASE_URL" \
     '{tag: $tag, title: $title, release_notes: $notes, publish: false}')"
   log "==> Создаю черновик релиза $TAG"
   mutate POST "$RELEASE_PATH" "$body" "200 201"
@@ -222,7 +230,7 @@ if [ "$MODE" = prepare ]; then
 fi
 
 # --- Загрузка ассетов ------------------------------------------------------------
-# SHA256SUMS загружается последним: к этому моменту все архивы уже в релизе.
+# SHA256SUMS загружается последним, как в github-release.sh.
 files=()
 while IFS= read -r f; do
   files+=("$f")
@@ -230,21 +238,10 @@ done < <(find "$ASSETS_DIR" -mindepth 1 -maxdepth 1 -type f ! -name '.*' -exec b
   | LC_ALL=C sort | awk '$0 == "SHA256SUMS" { last = 1; next } { print } END { if (last) print "SHA256SUMS" }')
 [ ${#files[@]} -gt 0 ] || die "в $ASSETS_DIR нет файлов"
 
-# Проверка SHA256SUMS до любых загрузок: каждый архив из списка либо уже
-# в релизе, либо лежит в каталоге. Иначе черновик не трогаем.
 sums=""
-if [ "$NO_PUBLISH" -eq 0 ] && [ -f "$ASSETS_DIR/SHA256SUMS" ]; then
-  sums="$(cat "$ASSETS_DIR/SHA256SUMS")"
-  missing=()
-  while read -r sum file; do
-    printf '%s' "$sum" | grep -Eq '^[0-9a-f]{64}$' || die "SHA256SUMS: неверная строка для $file"
-    has_asset "$file" || [ -f "$ASSETS_DIR/$file" ] || missing+=("$file")
-  done <<< "$sums"
-  [ ${#missing[@]} -eq 0 ] || die "в релизе нет ассетов из SHA256SUMS: ${missing[*]}"
-fi
+[ ! -f "$ASSETS_DIR/SHA256SUMS" ] || sums="$ASSETS_DIR/SHA256SUMS"
 
 if [ "$REL_STATUS" = none ]; then
-  [ "$NO_PUBLISH" -eq 0 ] || die "черновика $TAG нет: его создаёт шаг --prepare"
   create_draft
 fi
 
@@ -253,9 +250,6 @@ for name in "${files[@]}"; do
   printf '%s' "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._+-]*$' \
     || die "недопустимое имя ассета: $name"
   if has_asset "$name"; then
-    if [ "$NO_PUBLISH" -eq 1 ]; then
-      die "ассет $name уже есть в черновике: перезапустите весь workflow, --prepare пересоздаст черновик"
-    fi
     log "    $name уже загружен"
     continue
   fi
@@ -277,11 +271,6 @@ for name in "${files[@]}"; do
   ASSETS="$(printf '%s\n%s' "$ASSETS" "$name")"
 done
 
-if [ "$NO_PUBLISH" -eq 1 ]; then
-  log "==> Загрузка завершена, публикация — в отдельной задаче"
-  exit 0
-fi
-
 # --- Публикация --------------------------------------------------------------------
 load_release_after_upload() {
   if [ "$DRY_RUN" -eq 0 ]; then
@@ -292,37 +281,19 @@ load_release_after_upload() {
 load_release_after_upload
 
 if [ -n "$sums" ]; then
-  missing=()
-  while read -r _ file; do
-    has_asset "$file" || missing+=("$file")
-  done <<< "$sums"
-  [ ${#missing[@]} -eq 0 ] || die "после загрузки в релизе нет ассетов из SHA256SUMS: ${missing[*]}"
+  notes="$(bash "$ROOT/scripts/release/release-notes.sh" "$TAG" "$sums" --links "$GITHUB_RELEASE_URL")"
+else
+  notes="Prebuilt \`wiki-mcp\` $TAG binaries: $GITHUB_RELEASE_URL"
 fi
 
-notes="Prebuilt \`wiki-mcp\` $TAG binaries.
-
-| Platform | Archive |
-| --- | --- |
-| macOS (universal: Apple silicon and Intel), signed and notarized | \`wiki-mcp-$TAG-macos-universal.tar.gz\` |
-| Linux x86_64 (static, musl) | \`wiki-mcp-$TAG-linux-x86_64.tar.gz\` |
-| Linux aarch64 (static, musl) | \`wiki-mcp-$TAG-linux-aarch64.tar.gz\` |
-| Windows x86_64 (not code-signed: SmartScreen may warn on first run) | \`wiki-mcp-$TAG-windows-x86_64.zip\` |
-
-Each archive contains the \`wiki-mcp\` binary (\`wiki-mcp.exe\` on Windows),
-\`README.md\` and the licenses.
-For the list of changes, see the commit history."
-if [ -n "$sums" ]; then
-  notes="$notes
-
-SHA-256 checksums (also in \`SHA256SUMS\`):
-
-\`\`\`text
-$sums
-\`\`\`"
-fi
-# Публичный релиз не должен ссылаться на внутренний трекер.
-if printf '%s' "$notes" | grep -Eq '(^|[^[:alnum:]_-])MCP-[0-9]+'; then
-  die "в описании релиза найден ключ задачи трекера"
+# Ссылки в описании ведут на релиз GitHub: он должен быть уже опубликован.
+# Запрос без токена: релиз публичный, а токен SourceCraft на GitHub не нужен.
+if [ "$DRY_RUN" -eq 0 ] && [ -z "${GITHUB_API_BASE:-}" ]; then
+  code="$(curl --proto '=https' -sS --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 60 \
+    -H 'Accept: application/vnd.github+json' -o "$WORK/gh-release.json" -w '%{http_code}' \
+    "https://api.github.com/repos/$GITHUB_REPO/releases/tags/$TAG")" || die "GET релиза $TAG на GitHub: запрос не выполнен"
+  [ "$code" = 200 ] && [ "$(jq -r '.draft' "$WORK/gh-release.json")" = false ] \
+    || die "релиз $TAG на GitHub не опубликован (HTTP $code): сначала github-release.sh"
 fi
 
 log "==> Описание релиза"

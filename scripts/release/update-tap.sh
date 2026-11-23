@@ -6,10 +6,11 @@
 #                                 [--assets-out <file>]
 #
 # Шаги:
-#   1. Суммы и адреса архивов. Без --sums: релиз <tag> в публичном репозитории
-#      должен быть опубликован (GET /repos/<PUBLIC_REPO>/releases/tag/<tag>),
-#      постоянные адреса ассетов берутся со страницы релизов сайта
-#      (resolve_web_links), SHA256SUMS скачивается по своему адресу без токена.
+#   1. Суммы и адреса архивов. Без --sums: релиз <tag> на GitHub должен быть
+#      опубликован (GET /repos/<GITHUB_REPO>/releases/tags/<tag>), архивы — его
+#      вложения с постоянными адресами
+#      https://github.com/<GITHUB_REPO>/releases/download/<tag>/<имя>;
+#      SHA256SUMS скачивается оттуда же без токена.
 #   2. Проверка загрузки (без --no-download-check): каждый архив скачивается
 #      по ссылке из формулы без авторизации, как это сделает brew, и его
 #      SHA-256 сверяется с SHA256SUMS. Так видно, что ссылки анонимные и рабочие.
@@ -33,12 +34,14 @@
 #   TAP_REPO_URL      адрес tap (по умолчанию https://git.sourcecraft.dev/filipov-dev/homebrew-tap.git;
 #                     для проверки можно указать путь к локальному bare-репозиторию)
 #   TAP_REPO_BRANCH   ветка tap (по умолчанию main; первый push её создаёт)
-#   TAP_REPO_TOKEN    персональный токен SourceCraft: push в tap (роль developer)
-#                     и чтение релиза через API (PAT читает любые публичные
-#                     репозитории). git получает его только через GIT_ASKPASS,
-#                     curl — через файл заголовков 600; в URL, argv и логе его нет.
-#   PUBLIC_REPO       <org>/<repo> с релизами (по умолчанию filipov-dev/wiki-mcp)
-#   RELEASE_API_BASE  адрес API (по умолчанию https://api.sourcecraft.tech; для
+#   TAP_REPO_TOKEN    персональный токен SourceCraft: push в tap (роль developer).
+#                     git получает его только через GIT_ASKPASS; в URL, argv и логе
+#                     его нет.
+#   GITHUB_RELEASE_TOKEN  необязательный токен GitHub: чтение релиза через API идёт
+#                     с ним, чтобы не упираться в лимит анонимных запросов с адреса
+#                     раннера. curl получает его через файл заголовков 600.
+#   GITHUB_REPO       <org>/<repo> с релизами на GitHub (по умолчанию filipov-dev/wiki-mcp)
+#   GITHUB_API_BASE   адрес API (по умолчанию https://api.github.com; для
 #                     проверки — локальная заглушка http://127.0.0.1:<порт>)
 #   RELEASE_AUTHOR_NAME / RELEASE_AUTHOR_EMAIL  автор коммита
 #                     (по умолчанию "wiki-mcp release bot" / noreply@wiki-mcp.invalid)
@@ -96,7 +99,7 @@ esac
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TAP_REPO_URL="${TAP_REPO_URL:-https://git.sourcecraft.dev/filipov-dev/homebrew-tap.git}"
 TAP_REPO_BRANCH="${TAP_REPO_BRANCH:-main}"
-PUBLIC_REPO="${PUBLIC_REPO:-filipov-dev/wiki-mcp}"
+GITHUB_REPO="${GITHUB_REPO:-filipov-dev/wiki-mcp}"
 RELEASE_AUTHOR_NAME="${RELEASE_AUTHOR_NAME:-wiki-mcp release bot}"
 RELEASE_AUTHOR_EMAIL="${RELEASE_AUTHOR_EMAIL:-noreply@wiki-mcp.invalid}"
 FORMULA_PATH="Formula/wiki-mcp.rb"
@@ -110,6 +113,7 @@ ASSET_NAMES=(
 need_jq=0
 [ -n "$SUMS_FILE" ] || need_jq=1
 [ -z "$LINKS_JSON" ] || need_jq=1
+
 if [ "$need_jq" -eq 1 ] && ! command -v jq >/dev/null 2>&1; then
   if [ "$(id -u)" = 0 ] && command -v apt-get >/dev/null 2>&1; then
     log "==> Устанавливаю jq"
@@ -134,104 +138,55 @@ trap 'rm -rf "$WORK"' EXIT
 # --- Аутентификация ----------------------------------------------------------
 # Заголовок для API пишется встроенным printf в файл 600 внутри каталога 700.
 AUTH_ARGS=()
-if [ -n "${TAP_REPO_TOKEN:-}" ]; then
-  printf 'Authorization: Bearer %s\n' "$TAP_REPO_TOKEN" > "$WORK/auth-header"
+if [ -n "${GITHUB_RELEASE_TOKEN:-}" ]; then
+  printf 'Authorization: Bearer %s\n' "$GITHUB_RELEASE_TOKEN" > "$WORK/auth-header"
   AUTH_ARGS=(-H "@$WORK/auth-header")
 fi
 
-# Анонимная загрузка, как в brew: только https, редиректы тоже только на https.
-fetch_anon() {
-  curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 \
-    --connect-timeout 20 --max-time 900 -o "$2" "$1"
-}
+# Все запросы этого скрипта только читают, поэтому повторяются при любой ошибке:
+# без --retry-all-errors curl не повторяет обрыв соединения (код 7), из-за
+# которого шаг tap однажды упал после уже опубликованного релиза.
+RETRY_ARGS=(--retry 5 --retry-delay 5 --retry-all-errors)
 
-# --- Постоянные адреса ассетов -----------------------------------------------
-# Страница релизов сайта SourceCraft скачивает ассеты по адресу
-# https://sourcecraft.dev/api/attachments/<числовой id>: для публичного
-# репозитория он работает без входа и отвечает 302 на временную ссылку
-# Object Storage (brew идёт по редиректу). Числовой id есть только во
-# внутреннем API сайта (gateway/root/api), которым пользуется сама страница:
-# анонимный POST с CSRF-токеном из cookie. Этот API не документирован,
-# поэтому ответы проверяются строго, UUID вложений сверяются с публичным API,
-# а ниже каждый архив скачивается и сверяется с SHA256SUMS.
-WEB_BASE="https://sourcecraft.dev"
-web_curl() {
-  curl --proto '=https' --proto-redir '=https' -fsS --retry 3 --retry-delay 2 \
-    --connect-timeout 20 --max-time 120 "$@"
-}
-# resolve_web_links <release.json из публичного API> <out.json>
-# out.json: {"tag", "status": "published", "assets": [{"name", "link"}]} —
-# формат, который понимает homebrew-formula.sh --links-json.
-resolve_web_links() {
-  local api_json="$1" out="$2" jar="$WORK/web-cookies" csrf repo_id
-  local org="${PUBLIC_REPO%%/*}" repo="${PUBLIC_REPO#*/}"
-  log "==> Адреса ассетов со страницы релизов $WEB_BASE/$PUBLIC_REPO"
-  web_curl -c "$jar" -o /dev/null "$WEB_BASE/$PUBLIC_REPO/releases" \
-    || die "страница релизов $PUBLIC_REPO недоступна"
-  csrf="$(awk '$6 == "CSRF-TOKEN" { print $7 }' "$jar" | tail -n1 | sed 's/%3[Aa]/:/g')"
-  printf '%s' "$csrf" | grep -Eq '^[0-9A-Za-z]+:[0-9]+$' \
-    || die "сайт не выдал CSRF-TOKEN в ожидаемом виде: внутренний API сайта изменился"
-  gateway() {
-    web_curl -b "$jar" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
-      -H 'Accept: application/json' -X POST --data "$2" -o "$3" "$WEB_BASE/gateway/root/api/$1"
-  }
-  gateway getRepo "$(jq -cn --arg o "$org" --arg r "$repo" '{fullSlug: {orgSlug: $o, repoSlug: $r}}')" \
-    "$WORK/web-repo.json" || die "getRepo сайта не ответил: внутренний API сайта изменился"
-  repo_id="$(jq -r '.id // empty' "$WORK/web-repo.json")"
-  printf '%s' "$repo_id" | grep -Eq '^[0-9]+$' || die "getRepo сайта вернул неожиданный id '$repo_id'"
-  gateway listReleases \
-    "$(jq -cn --arg id "$repo_id" '{repoId: $id, pageSize: "100", sortBy: [{column: "released_at", direction: "DESC"}]}')" \
-    "$WORK/web-releases.json" || die "listReleases сайта не ответил: внутренний API сайта изменился"
-  jq -e --arg t "$TAG" --arg base "$WEB_BASE/api/attachments/" --slurpfile api "$api_json" '
-    ($api[0].assets // [] | map(select(.attachment.id != null) | {key: .name, value: .attachment.id}) | from_entries) as $uuids
-    | [.releases[]? | select(.tag == $t)]
-    | if length != 1 then error("релиз не найден") else .[0] end
-    | {tag: .tag,
-       status: (if .releaseStatus == "STATUS_PUBLISHED" then "published" else (.releaseStatus // "") end),
-       assets: [.assets[]?
-                | select(.attachment.id? and (.attachment.id | test("^[0-9]+$")))
-                | if $uuids[.name] != .attachment.uuid then error("UUID вложения \(.name) не совпадает с API") else . end
-                | {name: .name, link: ($base + .attachment.id)}]}
-    | if (.assets | length) == ($uuids | length) then . else error("набор ассетов не совпадает с API") end
-  ' "$WORK/web-releases.json" > "$out" 2> "$WORK/jq-err" \
-    || die "ответ сайта по релизу $TAG не сходится с публичным API: $(head -c 300 "$WORK/jq-err")"
+# Анонимная загрузка, как в brew: только https, редиректы тоже только на https
+# (адрес вложения GitHub отвечает 302 на хранилище объектов).
+fetch_anon() {
+  curl --proto '=https' --proto-redir '=https' -fsSL "${RETRY_ARGS[@]}" \
+    --connect-timeout 20 --max-time 900 -o "$2" "$1"
 }
 
 # --- Суммы и адреса из релиза ------------------------------------------------
 if [ -z "$SUMS_FILE" ]; then
   command -v curl >/dev/null 2>&1 || die "нужен curl"
-  API_BASE="${RELEASE_API_BASE:-https://api.sourcecraft.tech}"
+  API_BASE="${GITHUB_API_BASE:-https://api.github.com}"
   API_BASE="${API_BASE%/}"
   case "$API_BASE" in
-    https://api.sourcecraft.tech) CURL_PROTO="=https" ;;
+    https://api.github.com) CURL_PROTO="=https" ;;
     http://127.0.0.1:[0-9]* | http://localhost:[0-9]*) CURL_PROTO="=http" ;;
-    *) die "RELEASE_API_BASE: допустимы https://api.sourcecraft.tech и локальная заглушка http://127.0.0.1:<порт>" ;;
+    *) die "GITHUB_API_BASE: допустимы https://api.github.com и локальная заглушка http://127.0.0.1:<порт>" ;;
   esac
-  printf '%s' "$PUBLIC_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' \
-    || die "PUBLIC_REPO должен быть вида <org>/<repo>"
-  # API SourceCraft без токена отвечает 401 даже для публичных репозиториев.
-  [ ${#AUTH_ARGS[@]} -gt 0 ] || die "для чтения релиза через API нужен TAP_REPO_TOKEN (или --sums с адресами)"
+  printf '%s' "$GITHUB_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' \
+    || die "GITHUB_REPO должен быть вида <org>/<repo>"
 
-  log "==> Релиз $TAG в $PUBLIC_REPO"
-  code="$(curl --proto "$CURL_PROTO" -sS --retry 3 --retry-delay 2 \
-    --connect-timeout 20 --max-time 120 -H 'Accept: application/json' "${AUTH_ARGS[@]}" \
+  log "==> Релиз $TAG в github.com/$GITHUB_REPO"
+  # Черновик по этому адресу не виден (404): формула — только для опубликованного.
+  code="$(curl --proto "$CURL_PROTO" -sS "${RETRY_ARGS[@]}" \
+    --connect-timeout 20 --max-time 120 -H 'Accept: application/vnd.github+json' \
+    -H 'X-GitHub-Api-Version: 2022-11-28' ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
     -o "$WORK/release.json" -w '%{http_code}' \
-    "$API_BASE/repos/$PUBLIC_REPO/releases/tag/$TAG")" || die "GET релиза $TAG: запрос не выполнен"
+    "$API_BASE/repos/$GITHUB_REPO/releases/tags/$TAG")" || die "GET релиза $TAG: запрос не выполнен"
   [ "$code" = 200 ] || die "GET релиза $TAG: HTTP $code $(head -c 300 "$WORK/release.json" 2>/dev/null || true)"
-  status="$(jq -r '.status // ""' "$WORK/release.json")"
-  [ "$status" = published ] || die "релиз $TAG в статусе '$status', ожидался published"
+  [ "$(jq -r '.draft' "$WORK/release.json")" = false ] || die "релиз $TAG на GitHub не опубликован"
+  for name in "${ASSET_NAMES[@]}" SHA256SUMS; do
+    jq -e --arg n "$name" 'any(.assets[]?; .name == $n and .state == "uploaded")' "$WORK/release.json" >/dev/null \
+      || die "в релизе $TAG на GitHub нет ассета $name"
+  done
 
-  # У загруженных ассетов API отдаёт только attachment.id (UUID), без адреса
-  # скачивания. Постоянный адрес берётся у сайта SourceCraft (см. resolve_web_links).
-  resolve_web_links "$WORK/release.json" "$WORK/links.json"
-
-  sums_link="$(jq -r '[.assets[]? | select(.name == "SHA256SUMS") | .link // empty] | first // empty' "$WORK/links.json")"
-  [ -n "$sums_link" ] || die "в релизе $TAG нет ассета SHA256SUMS"
+  URL_BASE="https://github.com/$GITHUB_REPO/releases/download/$TAG"
   log "==> Скачиваю SHA256SUMS без токена"
-  fetch_anon "$sums_link" "$WORK/SHA256SUMS" \
-    || die "SHA256SUMS не скачивается анонимно по $sums_link: brew тоже не сможет скачать архивы"
+  fetch_anon "$URL_BASE/SHA256SUMS" "$WORK/SHA256SUMS" \
+    || die "SHA256SUMS не скачивается анонимно по $URL_BASE/SHA256SUMS: brew тоже не сможет скачать архивы"
   SUMS_FILE="$WORK/SHA256SUMS"
-  LINKS_JSON="$WORK/links.json"
 fi
 
 # --- Формула -----------------------------------------------------------------
