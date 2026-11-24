@@ -797,12 +797,6 @@ fn file_content(size: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn upload_url_streams_a_large_file_to_wiki() {
-    // Логи сервера попадают в вывод теста, если он упадёт: под Windows клиент видит
-    // только обрыв соединения, а причину пишет сервер.
-    let _ = tracing_subscriber::fmt()
-        .with_test_writer()
-        .with_env_filter("wiki_mcp=debug,wiki_mcp_core=debug,wiki_api=debug")
-        .try_init();
     let api = MockServer::start().await;
     let size = PART + 1000;
     mount_page(&api).await;
@@ -893,7 +887,11 @@ async fn upload_url_streams_a_large_file_to_wiki() {
     assert_eq!(parts.concat(), content);
 
     // Адрес одноразовый: повтор отклоняется и в Wiki не идёт (сессия создана один раз).
-    let (status, body) = TestServer::send(server.put_file(url, "upload-token", content)).await;
+    // Использованный адрес отклоняется до проверки размера, поэтому хватает короткого тела:
+    // на большое тело сервер отвечает, не дочитав его, и под Windows клиент видит обрыв
+    // соединения (WSAECONNABORTED) вместо ответа.
+    let (status, body) =
+        TestServer::send(server.put_file(url, "upload-token", content[..10].to_vec())).await;
     assert_eq!(status, 410, "{body}");
     assert!(body.contains("already used"), "{body}");
 }
