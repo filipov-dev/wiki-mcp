@@ -1135,9 +1135,13 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Warning:"), "{text}");
+        // На Windows `canonicalize` даёт verbatim-путь (`\\?\C:\…`), а в выводе
+        // каталоги показываются без префикса.
         let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let tmp = tmp.display().to_string();
+        let tmp = tmp.strip_prefix(r"\\?\").unwrap_or(&tmp);
         assert!(text.contains("Files:     "), "{text}");
-        assert!(text.contains(&tmp.display().to_string()), "{text}");
+        assert!(text.contains(tmp), "{text}");
         assert!(!text.contains("serve-test-token"), "{text}");
         assert!(!text.contains("cannot start"), "{text}");
         let destructive = ToolRegistry::new(&ServerOptions {

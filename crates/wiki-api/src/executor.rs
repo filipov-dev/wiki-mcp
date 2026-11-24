@@ -1144,6 +1144,14 @@ async fn read_file_body(path: &Path, range: Option<(u64, u64)>) -> Result<Vec<u8
 /// по-прежнему канонический и указывает на тот же файл, что открытый дескриптор
 /// ([`ensure_same_file`]). Иначе — [`ApiError::LocalFileChanged`], запрос не отправляется.
 async fn open_verified(path: &Path) -> Result<tokio::fs::File, ApiError> {
+    // Каталог на Windows не открывается как файл (`Access is denied`), поэтому тип
+    // проверяется и до открытия: ошибка одна и та же на всех платформах.
+    if tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| !meta.is_file())
+    {
+        return Err(not_regular_file(path));
+    }
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|e| io_error("не удалось открыть файл", path, &e))?;
@@ -1152,13 +1160,14 @@ async fn open_verified(path: &Path) -> Result<tokio::fs::File, ApiError> {
         .await
         .map_err(|e| io_error("не удалось прочитать файл", path, &e))?;
     if !opened.is_file() {
-        return Err(ApiError::InvalidRequest(format!(
-            "`{}` не обычный файл",
-            path.display()
-        )));
+        return Err(not_regular_file(path));
     }
     ensure_same_file(path, &opened).await?;
     Ok(file)
+}
+
+fn not_regular_file(path: &Path) -> ApiError {
+    ApiError::InvalidRequest(format!("`{}` не обычный файл", path.display()))
 }
 
 /// Путь `path` канонический и сейчас указывает на тот же файл, что `opened` (метаданные
