@@ -20,14 +20,18 @@
 # Не держите в очереди больше одного прогона: один push на PR, без лишних
 # коммитов слияния. SourceCraft CI читает этот файл только из main.
 #
-# windows-check (задача verify): нативная сборка x86_64-pc-windows-msvc на
-# Windows-раннере, запуск бинарника, токен в Credential Manager, MCP initialize
-# через stdio и HTTP (scripts/ci/windows-smoke.ps1), упаковка и загрузка в
-# заглушку API (scripts/ci/windows-release-test.ps1). Тесты и clippy под Windows
-# в CI не запускаются (логика общая и проверяется на Linux); вручную —
-# scripts/ci/windows-build.ps1 -Check. Каталог сборки cargo на раннере постоянный
-# (%LOCALAPPDATA%\wiki-mcp-ci\target пользователя раннера, отдельно от других
-# проектов), сборка разбита на кубы (scripts/ci/windows-build.ps1 -BudgetSeconds).
+# windows-check (задача verify): cargo test и clippy для x86_64-pc-windows-msvc
+# на Windows-раннере (scripts/ci/windows-build.ps1 -Check) — только так
+# компилируется и проверяется код под cfg(windows): Credential Manager и другие
+# платформенные ветки. Релизная сборка, запуск бинарника с токеном в Credential
+# Manager (scripts/ci/windows-smoke.ps1) и упаковка идут только в релизе
+# (release-windows-x86_64): Windows-раннер не гарантирует данные между
+# задачами (rustup и кэш cargo могут пропасть), и релизная сборка с нуля в
+# verify заняла бы ещё 40-45 минут единственного общего раннера. Упаковку с
+# загрузкой в заглушку API можно проверить вручную:
+# scripts/ci/windows-release-test.ps1. Каталог сборки переживает только кубы
+# одной задачи, поэтому сборка разбита на кубы
+# (scripts/ci/windows-build.ps1 -BudgetSeconds).
 #
 # sign-check: ручная проверка подписи Developer ID и нотаризации
 # (scripts/release/macos-sign.sh). Workflow не указан в `on`, поэтому PR и push
@@ -270,8 +274,8 @@ workflows:
       # файлом; тег скрипты берут из SOURCECRAFT_COMMIT_REF_NAME сами. Bash-скрипты
       # публикации здесь не подходят (нет jq), загрузку в черновик на GitHub делает
       # windows-upload.ps1. Проверка доступа к GitHub — bash-скрипт (curl есть в
-      # Git for Windows), до сборки. Подписи кода для Windows нет. Сборка разбита на два
-      # куба из-за лимита куба (см. задачу windows-check в verify).
+      # Git for Windows), до сборки. Подписи кода для Windows нет. Сборка разбита на три
+      # куба из-за лимита 1200 с на куб (см. задачу windows-check в verify).
       - name: release-windows-x86_64
         needs: [release-source]
         runs_on: [ "self-hosted", "windows" ]
@@ -286,6 +290,12 @@ workflows:
               - bash scripts/ci/github-reach.sh
               - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050
           - name: build-2
+            env:
+              CI: "true"
+              CARGO_TERM_COLOR: never
+            script:
+              - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050
+          - name: build-3
             env:
               CI: "true"
               CARGO_TERM_COLOR: never
@@ -461,35 +471,38 @@ tasks:
   # работает из cmd, PowerShell и bash). Переменные CI скрипты читают сами
   # ($env:...), без подстановки в строке script.
   #
-  # Сборка с нуля дольше одного куба, поэтому она разбита на два куба с одним
-  # вызовом windows-build.ps1 -BudgetSeconds: куб, которому не хватило
-  # времени, останавливает cargo и завершается успешно, следующий продолжает с
-  # готовых артефактов (каталог сборки постоянный, в профиле пользователя
-  # раннера), последний (-Final) падает, если сборка так и не закончилась. Кубы
-  # после завершения сборки выходят сразу.
+  # Задача ограничена 3600 с. Сборка с нуля долгая, поэтому она разбита на
+  # несколько кубов с одним вызовом windows-build.ps1 -BudgetSeconds: куб,
+  # которому не хватило времени, останавливает cargo и завершается успешно,
+  # следующий продолжает с готовых артефактов (каталог сборки в профиле
+  # пользователя раннера переживает кубы одной задачи), последний (-Final)
+  # падает, если сборка так и не закончилась. Кубы после завершения сборки
+  # выходят сразу. Кубов три: раннер не гарантирует данные между задачами, и
+  # задача может начаться с чистой ОС (rustup и сборка — с нуля); релизная
+  # сборка с нуля занимает около 2300-2800 с, три куба по 1050 с вместе с
+  # подготовкой, smoke и упаковкой укладываются в 3600 с задачи. windows-check —
+  # тесты и clippy в профиле dev (windows-build.ps1 -Check), те же три куба.
   - name: windows-check
     runs_on: [ "self-hosted", "windows" ]
     cubes:
-      - name: build-1
+      - name: test-1
         env:
           CI: "true"
           CARGO_TERM_COLOR: never
         script:
-          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050
-      - name: build-2
+          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -Check -BudgetSeconds 1050
+      - name: test-2
         env:
           CI: "true"
           CARGO_TERM_COLOR: never
         script:
-          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -BudgetSeconds 1050 -Final
-      # Нативные кубы одной задачи работают в общем окружении раннера:
-      # бинарник из предыдущего куба остаётся на месте.
-      - name: smoke
+          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -Check -BudgetSeconds 1050
+      - name: test-3
+        env:
+          CI: "true"
+          CARGO_TERM_COLOR: never
         script:
-          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-smoke.ps1 target/x86_64-pc-windows-msvc/release/wiki-mcp.exe
-      - name: release-steps
-        script:
-          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-release-test.ps1 target/x86_64-pc-windows-msvc/release/wiki-mcp.exe
+          - powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 -Check -BudgetSeconds 1050 -Final
 
   - name: build-macos
     runs_on: [ "self-hosted", "macos" ]
