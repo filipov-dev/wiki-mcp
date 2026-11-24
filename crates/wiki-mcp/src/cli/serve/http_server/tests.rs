@@ -797,6 +797,12 @@ fn file_content(size: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn upload_url_streams_a_large_file_to_wiki() {
+    // Логи сервера попадают в вывод теста, если он упадёт: под Windows клиент видит
+    // только обрыв соединения, а причину пишет сервер.
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("wiki_mcp=debug,wiki_mcp_core=debug,wiki_api=debug")
+        .try_init();
     let api = MockServer::start().await;
     let size = PART + 1000;
     mount_page(&api).await;
