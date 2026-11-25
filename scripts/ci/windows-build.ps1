@@ -3,15 +3,21 @@
 #
 #   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-build.ps1 [-Check] [-BudgetSeconds N [-Final]]
 #
-# -Check (ручной запуск, в CI не используется): вместо релизной сборки cargo clippy
-# -D warnings и cargo test для x86_64-pc-windows-msvc.
+# Без флагов — релизная сборка (задача release-windows-x86_64 релиза).
+# -Check (кубы test-* задачи windows-check в PR и main): вместо релизной сборки
+# cargo test и cargo clippy -D warnings для x86_64-pc-windows-msvc в профиле dev.
+# Только так компилируется и проверяется код под cfg(windows): Linux- и
+# macOS-сборки его не видят. Профиль dev: без оптимизаций сборка с нуля короче,
+# а отладочная информация тестам не нужна (PDB у MSVC линкуются долго).
 #
 # Лимиты SourceCraft CI: куб — до 1200 с, задача — до 3600 с, в том числе на
 # self-hosted раннере. Сборка с нуля (aws-lc-sys, сгенерированный клиент API)
 # дольше одного куба, поэтому:
-#   - каталог сборки cargo постоянный, в профиле пользователя раннера
-#     (%LOCALAPPDATA%\wiki-mcp-ci\target, или CARGO_TARGET_DIR):
-#     следующие запуски пересобирают только изменённое;
+#   - каталог сборки cargo — в профиле пользователя раннера
+#     (%LOCALAPPDATA%\wiki-mcp-ci\target, или CARGO_TARGET_DIR).
+#     Он переживает кубы одной задачи, но не задачи: каждая задача на
+#     Windows-раннере получает чистую ОС, rustup ставится заново, а сборка
+#     идёт с нуля;
 #   - -BudgetSeconds N: если cargo не успел за N секунд от старта скрипта,
 #     дерево процессов cargo завершается, а скрипт выходит с кодом 0 —
 #     следующий куб с тем же вызовом продолжает с готовых артефактов.
@@ -37,7 +43,7 @@
 #      Visual C++ Redistributable (vcruntime140.dll) на машине пользователя.
 #
 # Результат: target\x86_64-pc-windows-msvc\release\wiki-mcp.exe в
-# рабочем каталоге (копия из постоянного каталога сборки).
+# рабочем каталоге (копия из каталога сборки).
 [CmdletBinding()]
 param([switch]$Check, [int]$BudgetSeconds = 0, [switch]$Final)
 
@@ -182,14 +188,39 @@ if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
   $env:AWS_LC_SYS_PREBUILT_NASM = '1'
   Write-Info 'NASM not found: AWS_LC_SYS_PREBUILT_NASM=1'
 }
+# Узлы MSBuild (если C-код собирается через CMake) не остаются жить после сборки.
+$env:MSBUILDDISABLENODEREUSE = '1'
 
-# Постоянный каталог сборки: см. лимиты в начале файла. cargo блокирует каталог
-# на время сборки, поэтому параллельные задачи на раннере не портят друг другу
-# артефакты, а ждут.
+# Каталог сборки: см. лимиты в начале файла. cargo блокирует каталог на время
+# сборки, поэтому параллельные запуски не портят друг другу артефакты, а ждут.
 if (-not $env:CARGO_TARGET_DIR) {
   $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'wiki-mcp-ci\target'
 }
 Write-Info "CARGO_TARGET_DIR: $env:CARGO_TARGET_DIR"
+
+# Процессы сборки, которые могут пережить cargo: mspdbsrv.exe (сервер PDB у
+# cl.exe и link.exe) и узлы MSBuild отделяются от дерева процессов, taskkill /T
+# их не находит, а унаследованные дескрипторы консоли куба они держат — и раннер
+# ждёт их до лимита куба. Завершаются только процессы, которых не было до
+# запуска cargo, и программы из каталога сборки (build-скрипты, тесты).
+$LeftoverNames = @('mspdbsrv', 'MSBuild', 'cl', 'link', 'cmake', 'nasm', 'rustc', 'cargo')
+function Get-LeftoverIds {
+  @(Get-Process -Name $LeftoverNames -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+}
+function Stop-Leftovers([int[]]$Before) {
+  $targetDir = $env:CARGO_TARGET_DIR.TrimEnd('\') + '\'
+  $named = @(Get-Process -Name $LeftoverNames -ErrorAction SilentlyContinue |
+      Where-Object { $Before -notcontains $_.Id })
+  $built = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+      $path = $null
+      try { $path = $_.Path } catch { }
+      $path -and $path.StartsWith($targetDir, [StringComparison]::OrdinalIgnoreCase)
+    })
+  foreach ($p in ($named + $built)) {
+    Write-Info "Stopping leftover $($p.ProcessName) (pid $($p.Id))"
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  }
+}
 
 # cargo с ограничением по времени. Вывод не перехватывается: дочерний процесс
 # пишет прямо в консоль куба. Возвращает $false, если время вышло и дерево
@@ -202,6 +233,7 @@ function Invoke-Cargo([string[]]$CargoArgs) {
   }
   $left = [int]($BudgetSeconds - ((Get-Date) - $Started).TotalSeconds)
   if ($left -le 0) { return $false }
+  $before = Get-LeftoverIds
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = (Get-Command cargo).Source
   $psi.Arguments = $CargoArgs -join ' '
@@ -210,22 +242,23 @@ function Invoke-Cargo([string[]]$CargoArgs) {
   $proc = [System.Diagnostics.Process]::Start($psi)
   if (-not $proc.WaitForExit($left * 1000)) {
     Write-Step "Time budget of $BudgetSeconds s is spent, stopping cargo (pid $($proc.Id))"
-    # taskkill пишет в stderr про процессы, которые уже завершаются; в Windows
-    # PowerShell 5.1 с ErrorActionPreference=Stop это стало бы ошибкой куба, а
-    # нехватка времени должна завершать куб успешно (следующий продолжит сборку).
+    # taskkill пишет в stderr про процессы, которые уже завершились; при 'Stop'
+    # Windows PowerShell 5.1 превратил бы это в исключение и уронил куб.
     $saved = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-      & taskkill.exe /T /F /PID $proc.Id 2>&1 | ForEach-Object { Write-Info ([string]$_) }
-    } catch {
-      Write-Info "taskkill: $($_.Exception.Message)"
+      & taskkill.exe /T /F /PID $proc.Id 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) { Write-Info $_.Exception.Message } else { Write-Info ([string]$_) }
+      }
     } finally {
       $ErrorActionPreference = $saved
     }
-    $null = $proc.WaitForExit(60000)
+    $null = $proc.WaitForExit(30000)
+    Stop-Leftovers $before
     return $false
   }
   $proc.WaitForExit()
+  Stop-Leftovers $before
   if ($proc.ExitCode -ne 0) { throw "cargo $($CargoArgs -join ' ') exited with code $($proc.ExitCode)" }
   return $true
 }
@@ -234,7 +267,8 @@ function Stop-OnBudget {
   $spent = [int]((Get-Date) - $Started).TotalSeconds
   if ($Final) {
     throw ("The build did not finish within the time budget ($spent s) of the last cube. " +
-      "Finished crates stay in $env:CARGO_TARGET_DIR: rerun the workflow to continue.")
+      'Every task on the runner starts on a clean OS, so a rerun starts from scratch: ' +
+      'add a cube to the chain in .sourcecraft/ci.yaml.')
   }
   Write-Step "Not finished after $spent s; the next cube continues from $env:CARGO_TARGET_DIR"
   exit 0
@@ -242,8 +276,11 @@ function Stop-OnBudget {
 
 if ($Check) {
   # Код под cfg(windows) проверяется только здесь: Linux- и macOS-сборки его не компилируют.
+  # Профиль dev без отладочной информации (см. начало файла). Сначала тесты:
+  # clippy после них переиспользует build-скрипты и proc-macro.
+  $env:CARGO_PROFILE_DEV_DEBUG = '0'
+  if (-not (Invoke-Cargo @('test', '--locked', '--no-fail-fast', '--target', $Target))) { Stop-OnBudget }
   if (-not (Invoke-Cargo @('clippy', '--all-targets', '--locked', '--target', $Target, '--', '-D', 'warnings'))) { Stop-OnBudget }
-  if (-not (Invoke-Cargo @('test', '--locked', '--target', $Target))) { Stop-OnBudget }
 } else {
   if (-not (Invoke-Cargo @('build', '--release', '--locked', '--target', $Target, '-p', $BinName))) { Stop-OnBudget }
 
