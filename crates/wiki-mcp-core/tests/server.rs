@@ -755,7 +755,11 @@ async fn files_are_uploaded_and_downloaded_inside_allowed_directories() {
         start_with_files(self::client(&api), options(AccessLevel::Write, None), files).await;
 
     let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
-    assert!(instructions.contains(&display(&root)), "{instructions}");
+    // На Windows канонический путь — verbatim (`\\?\C:\…`), а в инструкциях каталоги
+    // показываются без префикса.
+    let shown = display(&root);
+    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+    assert!(instructions.contains(shown), "{instructions}");
     let tools = client.list_all_tools().await.unwrap();
     let listed = names(&tools);
     for name in ["upload_file_part", "download_attachment"] {
