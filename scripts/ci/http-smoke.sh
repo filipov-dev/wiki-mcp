@@ -1,10 +1,10 @@
 #!/bin/sh
-# Проверка запущенного сервера wiki-mcp в HTTP-режиме (serve --http), например
+# Проверка запущенного сервера wiki-mcp в HTTP-режиме (serve --http-config), например
 # контейнера из Dockerfile. POSIX sh и curl: работает в Alpine и Debian slim.
 #
 #   scripts/ci/http-smoke.sh <base-url>     # например http://127.0.0.1:8767
 #
-# Сервер должен быть запущен без --org-id и --cloud-org-id. Проверяется:
+# В файле настроек сервера не должно быть org_id и cloud_org_id. Проверяется:
 #   - GET /health отвечает 200 и {"status":"ok"};
 #   - без Authorization — 401 и WWW-Authenticate со схемами OAuth и Bearer;
 #   - чужой Host — 403 ещё до проверки токена; браузерный Origin — 403;

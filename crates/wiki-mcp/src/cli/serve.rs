@@ -1,299 +1,155 @@
-//! `wiki-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http`).
+//! `wiki-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http-config`).
 //!
 //! stdio: stdout занят протоколом MCP, всё остальное (логи, ошибки запуска) — только в stderr.
-//! Токен и организация берутся только из профиля: токен — из системного хранилища, тип
-//! токена и организация — из `profiles.toml`. Профиль с IAM-токенами из `yc` или по ключу
-//! сервисного аккаунта получает токены сам при запросах и обновляет их до истечения срока
-//! (`wiki_api::iam::IamTokens`), токены держатся только в памяти. Переменные окружения токен
-//! не задают.
+//! Всё берётся из профиля. Токен (OAuth или IAM) — из системного хранилища, тип токена — из
+//! `profiles.toml`; IAM-токены из `yc` или по ключу сервисного аккаунта сервер получает сам,
+//! обновляет до истечения срока и держит только в памяти (`wiki_api::iam::IamTokens`).
+//! Переменные окружения токен не задают. Организация и настройки сервера — тоже из
+//! `profiles.toml`: организацию задают `auth login` и `connect`, настройки — только
+//! `wiki-mcp ui`. На macOS права сверх чтения ещё и должны быть одобрены владельцем
+//! ([`mcp_kit::approval`]).
 //!
-//! Права (уровень доступа и каталоги `allow_path`) — из настроек профиля; флаги командной
-//! строки их только сужают, на macOS права сверх чтения ещё и должны быть одобрены
-//! владельцем ([`mcp_kit::approval`]). Наборы: флаги, иначе профиль, иначе по умолчанию.
+//! HTTP ([`http_server`]): все настройки — в одном файле ([`mcp_kit::http`]). Профилей и
+//! хранилища нет: токен (и организация, если её не задаёт файл) приходит в заголовках каждого
+//! запроса агента и нигде не сохраняется, локальные файлы выключены. Права профиля и
+//! одобрение здесь не применяются: своего токена у сервера нет, а доступ агента ограничивает
+//! токен, который он сам присылает.
 //!
-//! HTTP ([`http_server`]): профилей и хранилища нет, токен (и организация, если её не задаёт
-//! флаг сервера) приходит в заголовках каждого запроса агента и нигде не сохраняется. Уровень
-//! доступа и наборы задаёт оператор флагами `serve --http`: права профиля и одобрение на macOS
-//! относятся только к stdio (`serve`, `call`, `connect`). Токен в HTTP-режиме виден агенту,
-//! поэтому уровень сервера — страховка от ошибок, а не граница. Локальные файлы выключены
-//! (`ServerOptions::local_machine = false`).
-//!
-//! `serve --status` печатает действующие настройки (профиль, тип токена, организация, уровень
-//! доступа и его одобрение, наборы, разрешённые каталоги) и выходит, не запуская сервер и не
-//! обращаясь к API. С `--http` он недоступен: остальные настройки HTTP-сервера — флаги запуска.
-//!
-//! Локальные файлы (загрузка части файла, скачивание вложений в `save_to`) разрешены только
-//! в рабочем каталоге, временном каталоге и каталогах `allow_path` профиля (`FilePolicy`).
-//!
-//! Пользовательские инструменты ([`crate::cli::tools`]) читаются при запуске: в stdio — файл
-//! пользователя и `--tools-file`, в HTTP — только `--tools-file`. Фильтры `jq` выполняются в
-//! дочернем процессе этого бинарника ([`crate::cli::jq_worker`]). Динамические наборы
-//! (`--dynamic-toolsets`) есть только в stdio: HTTP-режим не хранит сессий.
+//! Настройки проверяет [`local_options`]: она же проверяет их в `ui` перед сохранением и в
+//! `auth status`. Фильтры `jq` выполняются в дочернем процессе этого бинарника
+//! ([`crate::cli::jq_worker`]).
 
 mod http_server;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalState, ApprovalStore, Resolved};
-use mcp_kit::{AccessRequest, ProfileAccess};
+use mcp_kit::approval::{self, ApprovalStore};
+use mcp_kit::http::{HttpConfig, HttpSpec};
+use mcp_kit::settings::{Limits, ProfileConfig};
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
+use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
-use wiki_api::auth::{KEYRING_SERVICE, KeyringStore, TokenStore, service_account_key_account};
+use wiki_api::auth::{KeyringStore, TokenStore};
 use wiki_api::executor::{ApiClient, ClientConfig, Credentials, OrgId};
 use wiki_api::iam::IamTokens;
 use wiki_api::{AccessLevel, OrgKind, Organization};
-use wiki_mcp_core::{
-    ALL_TOOLSETS, FilePolicy, ServerOptions, ToolRegistry, WikiServer, access_from_flags,
-    access_name, default_toolsets, normalize_toolsets,
-};
+use wiki_mcp_core::{FilePolicy, ServerOptions, WikiServer, normalize_toolsets};
 
 use crate::cli::{jq_worker, tools};
 use crate::clients::EXE_STEM;
 use crate::profiles::{
-    DEFAULT_PROFILE, IamSourceKind, ProfileAuth, ProfileRepo, ProfileSettings, TokenType,
-    load_profile_with, validate_profile_name,
+    DEFAULT_PROFILE, ProfileAuth, ProfileRepo, ProfileSettings, TokenType, load_account,
 };
-use crate::ui::{TerminalUi, Ui};
 
-/// Таймаут запроса к API по умолчанию, секунды.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
-/// Лимит тела ответа, возвращаемого агенту, по умолчанию: 256 KiB.
-pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
-/// Уровень логов в stderr, если не задан ни `--log-level`, ни `RUST_LOG`.
-const DEFAULT_LOG_LEVEL: &str = "warn";
+/// Уровень логов в stderr, если его не задают ни настройки, ни `RUST_LOG`.
+pub const DEFAULT_LOG_LEVEL: &str = "warn";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = "\
-Access: the access level and the extra directories (allow_path) are settings of the profile; \
-change them with `wiki-mcp ui`. --allow-write, --allow-destructive and --allow-path can only \
-narrow them: asking for more than the profile allows is an error. On macOS, access above \
-read-only takes effect only after the owner approved it on this Mac (`wiki-mcp ui` asks for \
-Touch ID or the macOS password); without the approval the server runs read-only and says so in \
-stderr. --allow-destructive implies --allow-write; changing access rights to pages needs the \
+Over stdio (the default) the server takes everything from the profile: the token from the \
+system keychain, its type, the organization and the settings from profiles.toml. \
+`wiki-mcp auth login` stores the token and the organization. An OAuth token is sent as \
+`Authorization: OAuth <token>`, a Yandex Cloud IAM token as `Authorization: Bearer <token>`. A \
+profile set up with `auth login --iam-source yc` or `--iam-source service-account-key` gets \
+IAM tokens itself, renews them before they expire and keeps them in memory only. The token is \
+never read from environment variables or command-line arguments. The settings \
+(access, directories for local files, toolsets, custom tools files, timeout, response limit, \
+logs) are changed only in `wiki-mcp ui` and take effect after the MCP client restarts; \
+`wiki-mcp auth status` shows them. On macOS, access above read-only takes effect only after \
+the owner approved it in `ui` (Touch ID or the macOS password); without the approval the \
+server runs read-only and says so in stderr. Changing access rights to pages needs the \
 destructive level.
 
-Toolsets: --toolsets wins; without it the toolsets saved for the profile are used, otherwise \
-the default ones: pages, attachments, comments, grids. The `access` (personal access rights to \
-pages) and `extra` (operations missing from the Wiki API reference) toolsets are enabled only \
-explicitly. Use --toolsets all for every toolset; the error for an unknown name lists the \
-available ones.
+Toolsets: by default pages, attachments, comments and grids. The `access` (personal access \
+rights to pages) and `extra` (operations missing from the Wiki API reference) toolsets are \
+enabled only explicitly. With toolsets on demand (a setting of the profile) the server starts \
+with only `api_search`, `api_request`, `list_toolsets`, `enable_toolset` and \
+`disable_toolset`, plus the toolsets of the profile and the custom tools; the agent enables \
+other toolsets when it needs them (composite tools come with their toolset: \
+upload_attachment with attachments, wait_for_operation with pages), and the client is \
+notified that the tool list changed (`notifications/tools/list_changed`). The access level \
+still applies.
 
-Dynamic toolsets: with --dynamic-toolsets the server starts with only `api_search`, \
-`api_request`, `list_toolsets`, `enable_toolset` and `disable_toolset`, plus the toolsets given \
-with --toolsets and the custom tools; the agent enables toolsets on demand (composite tools come \
-with their toolset: upload_attachment with attachments, wait_for_operation with pages) and the \
-client is notified that the tool list changed. The access level still applies. Use it with \
-clients that load all tool descriptions up front and reload the list on \
-`notifications/tools/list_changed`. Not available in HTTP mode, which keeps no sessions.
-
-Response filter: every API tool and `api_request` accept an optional `jq` argument (jaq \
-dialect) applied to the JSON response after credentials are redacted; --max-response-bytes then \
-limits the filtered result. Cursors of list responses (`next_cursor`, `prev_cursor`) are kept \
-next to the filter output. Filters run in a child process without environment, files or \
+Response filter: API tools with a JSON response, custom tools and `api_request` accept an \
+optional `jq` argument (jaq dialect) applied to the response after credentials are redacted; \
+the response limit then applies to the filtered result. Composite tools and file downloads \
+take no filter. Cursors of list responses (`next_cursor`, `prev_cursor`) are \
+kept next to the filter output. Filters run in a child process without environment, files or \
 network, with a timeout.
 
 Custom tools: tools defined in tools.toml next to profiles.toml (~/.config/wiki-mcp/tools.toml) \
 are registered when the file exists; files from other places (for example, a project \
-repository) only with --tools-file. A custom tool calls one API operation with fixed arguments \
-and an optional `jq` filter, and has the access level of that operation; toolsets do not limit \
-it. Check the files with `wiki-mcp tools check`.
+repository) only when they are set in the profile. A custom tool calls one API operation with \
+fixed arguments and an optional `jq` filter, and has the access level of that operation; \
+toolsets do not limit it. Check the files with `wiki-mcp tools check`.
 
-Token and organization: read only from the profile (the token from the system keychain, its \
-type and the organization from profiles.toml); store them with `wiki-mcp auth login`. An OAuth \
-token is sent as `Authorization: OAuth <token>`, a Yandex Cloud IAM token as \
-`Authorization: Bearer <token>`. A profile set up with `--iam-source yc` or \
-`--iam-source service-account-key` gets IAM tokens itself (from `yc iam create-token` or for \
-the service account key in the system keychain), renews them before they expire and keeps \
-them in memory only, so the server runs for any time without a manual token update. The token \
-is never read from environment variables or command-line arguments.
+Local files: file arguments of tools (`file` of upload_attachment and upload_file_part, \
+`save_to` of attachment downloads and `api_request`) must be inside the server's working directory (unless it is the filesystem root or the home directory), the system \
+temp directory, or a directory of the profile. The temp directory is allowed for scratch files \
+and downloads; other programs share it, so keep nothing private there. Paths are checked after \
+resolving `..` and symbolic links, and existing files are never overwritten.
 
-Local files: file arguments of tools (`file` of upload_attachment and upload_file_part, `save_to` for attachment \
-downloads) must be inside the server's working directory (unless it is the filesystem root or \
-the home directory), the system temp directory, or an extra directory of the profile \
-(allow_path; --allow-path keeps only the given ones). The temp directory is allowed for scratch files and downloads; other programs share it, so keep \
-nothing private there. Paths are checked after resolving `..` and symbolic links: a link that \
-leads outside these directories is rejected, and existing files are never overwritten.
-
-Logs go to stderr only (stdout carries the MCP protocol). The level comes from --log-level, \
+Logs go to stderr (stdout carries the MCP protocol). The level comes from the settings, \
 otherwise from RUST_LOG, otherwise `warn`.
 
-HTTP mode (--http): the server listens on --listen (default 127.0.0.1:8767) and serves MCP at \
-/mcp (Streamable HTTP, stateless, JSON responses) and a health check at /health. There are no \
-profiles and no stored tokens: every request must carry the agent's Wiki token in \
-`Authorization: OAuth <token>` (OAuth token) or `Authorization: Bearer <token>` (Yandex Cloud \
-IAM token), and the organization in `X-Org-Id` or `X-Cloud-Org-Id` unless the server is bound \
-to one with --org-id or --cloud-org-id (then a different organization in a request is \
-rejected). Access level and toolsets come from the command line only: --allow-write and \
---allow-destructive set the access of the HTTP server (profiles and their access are for stdio \
-only). Local files are disabled: there are no upload and download tools. The Host header must \
-be a loopback name, the \
---listen address or an --allowed-host; browser requests are rejected unless their Origin is \
-allowed with --allowed-origin. Outside loopback, put the server behind a TLS reverse proxy.")]
+Over HTTP (--http-config) all the settings are in one TOML file. Every field is optional:
+  listen = \"127.0.0.1:8767\"            # MCP is at /mcp, the health check at /health
+  allowed_hosts = [\"mcp.example.com\"]  # Host values besides loopback and the listen address
+  allowed_origins = []                 # browser Origins; requests without Origin are allowed
+  access = \"read\"                      # read, write or destructive
+  toolsets = [\"pages\", \"grids\"]        # or [\"all\"]
+  tools_file = [\"/etc/wiki-mcp/tools.toml\"]  # custom tools
+  org_id = \"12345\"                     # bind to a Yandex 360 organization, or cloud_org_id
+  timeout = 60                         # seconds per API request
+  max_response_bytes = 262144
+  max_request_bytes = 1048576
+  log_level = \"warn\"
+There are no profiles and no stored tokens: every request must carry the agent's Wiki token \
+in `Authorization: OAuth <token>` (OAuth token) or `Authorization: Bearer <token>` (Yandex \
+Cloud IAM token), and the organization in `X-Org-Id` or `X-Cloud-Org-Id` unless the file sets \
+it (then a different organization in a request is rejected). Local files are disabled: \
+instead of file tools, with write access there is `create_upload_url`, which returns a one-time \
+upload URL. Outside loopback, put the server behind a TLS \
+reverse proxy.")]
 pub struct ServeArgs {
-    /// Profile with the token, organization and access [default: default]. Not available
-    /// with --http.
-    #[arg(long, conflicts_with = "http")]
+    /// Profile with the account and the settings of the server [default: default].
+    #[arg(long, conflicts_with = "http_config")]
     pub profile: Option<String>,
-    /// Limit the access to write (the profile must allow it). With --http: allow tools that
-    /// create or modify data.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Limit the access to destructive: also deleting data and changing access rights (the
-    /// profile must allow it; implies --allow-write). With --http: allow those tools.
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable, or `all`. With --dynamic-toolsets: the toolsets
-    /// enabled at start.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Load toolsets on demand: start with only the search, request and toolset tools, and
-    /// let the agent enable toolsets with `enable_toolset`. Not available with --http.
-    #[arg(long, conflicts_with = "http")]
-    pub dynamic_toolsets: bool,
-    /// Additional custom tools file (same format as ~/.config/wiki-mcp/tools.toml).
-    /// Repeatable. In HTTP mode only these files are read.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
-    /// Limit the extra directories of the profile to this one (it must be inside a directory
-    /// of the profile). Repeatable. Not available with --http.
-    #[arg(long, value_name = "DIR", conflicts_with = "http")]
-    pub allow_path: Vec<PathBuf>,
-    /// Timeout of one API request, in seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
-    pub timeout: u64,
-    /// Maximum size of an API response returned to the agent; larger responses are an error.
-    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
-    pub max_response_bytes: usize,
-    /// Log level or filter for stderr, e.g. `info` or `wiki_mcp_core=debug`.
-    #[arg(long, value_name = "LEVEL")]
-    pub log_level: Option<String>,
-    /// Print the effective profile, token type, organization, access level, toolsets and
-    /// allowed directories, then exit without starting the server. Not available with --http.
-    #[arg(long, conflicts_with = "http")]
-    pub status: bool,
-    /// Serve MCP over HTTP instead of stdio; each request carries the agent's token.
-    #[arg(long)]
-    pub http: bool,
-    /// Address and port to listen on in HTTP mode [default: 127.0.0.1:8767].
-    #[arg(long, value_name = "IP:PORT", requires = "http")]
-    pub listen: Option<SocketAddr>,
-    /// Extra allowed Host header value in HTTP mode: a name (any port) or name:port.
-    /// Repeatable.
-    #[arg(long, value_name = "HOST", requires = "http")]
-    pub allowed_host: Vec<String>,
-    /// Browser Origin allowed in HTTP mode, e.g. http://localhost:6274 (`:*` for any port).
-    /// Repeatable. Requests without an Origin header are always allowed.
-    #[arg(long, value_name = "ORIGIN", requires = "http")]
-    pub allowed_origin: Vec<String>,
-    /// HTTP mode: Yandex 360 for Business organization ID for every request (sent as
-    /// X-Org-Id). Requests may omit the organization header; another organization is rejected.
-    #[arg(
-        long,
-        value_name = "ID",
-        requires = "http",
-        conflicts_with = "cloud_org_id"
-    )]
-    pub org_id: Option<String>,
-    /// HTTP mode: Yandex Cloud Organization ID for every request (sent as X-Cloud-Org-Id).
-    #[arg(long, value_name = "ID", requires = "http")]
-    pub cloud_org_id: Option<String>,
-    /// Maximum size of an MCP request body in HTTP mode; larger requests get HTTP 413
-    /// [default: 1048576].
-    #[arg(long, value_name = "BYTES", requires = "http")]
-    pub max_request_bytes: Option<usize>,
-}
-
-impl ServeArgs {
-    /// `serve` без флагов для профиля `profile` (stdio): так сервер собирают `call` и `ui`.
-    pub fn for_profile(profile: Option<String>) -> Self {
-        Self {
-            profile,
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
-            dynamic_toolsets: false,
-            tools_file: Vec::new(),
-            allow_path: Vec::new(),
-            timeout: DEFAULT_TIMEOUT_SECS,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            log_level: None,
-            status: false,
-            http: false,
-            listen: None,
-            allowed_host: Vec::new(),
-            allowed_origin: Vec::new(),
-            org_id: None,
-            cloud_org_id: None,
-            max_request_bytes: None,
-        }
-    }
-
-    pub fn profile(&self) -> &str {
-        self.profile.as_deref().unwrap_or(DEFAULT_PROFILE)
-    }
-
-    /// Что просят флаги доступа.
-    fn access_request(&self) -> AccessRequest {
-        AccessRequest::from_flags(
-            self.allow_write,
-            self.allow_destructive,
-            self.allow_path.clone(),
-        )
-    }
-
-    /// Проверка аргументов до обращения к хранилищу.
-    fn validate(&self) -> anyhow::Result<()> {
-        if self.timeout == 0 {
-            bail!("--timeout must be greater than 0");
-        }
-        if self.max_response_bytes == 0 {
-            bail!("--max-response-bytes must be greater than 0");
-        }
-        if self.max_request_bytes == Some(0) {
-            bail!("--max-request-bytes must be greater than 0");
-        }
-        validate_profile_name(self.profile())
-    }
+    /// Serve MCP over HTTP instead of stdio, with the settings from this TOML file.
+    #[arg(long, value_name = "FILE")]
+    pub http_config: Option<PathBuf>,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
-    init_logging(args.log_level.as_deref())?;
-    args.validate()?;
-    if args.http {
-        let setup = HttpSetup::load(&args)?;
-        tracing::info!(
-            access = ?setup.options.max_access,
-            toolsets = ?setup.options.toolsets,
-            custom_tools = setup.options.custom_tools.len(),
-            "настройки MCP-сервера Wiki (HTTP)"
-        );
-        let listen = setup.listen;
-        let (server, http) = setup.server()?;
-        return http_server::run(server, listen, http).await;
+    match &args.http_config {
+        Some(path) => run_http(path).await,
+        None => run_stdio(args.profile.as_deref().unwrap_or(DEFAULT_PROFILE)).await,
     }
+}
+
+async fn run_stdio(profile: &str) -> anyhow::Result<()> {
     let repo = ProfileRepo::open_default()?;
+    let settings = repo.get_or_default(profile)?;
+    init_logging(settings.log_level.as_deref())?;
     let approvals = approval::platform_store(EXE_STEM);
-    if args.status {
-        return status(
-            &KeyringStore,
-            &repo,
-            approvals.as_deref(),
-            &args,
-            &mut TerminalUi,
-        );
-    }
-    let setup = Setup::load(&args, &KeyringStore, &repo, approvals.as_deref())?;
+    let setup = Setup::load(
+        profile,
+        &settings,
+        &repo,
+        &KeyringStore,
+        approvals.as_deref(),
+    )?;
     if let Some(warning) = &setup.warning {
         eprintln!("wiki-mcp: {warning}");
     }
     tracing::info!(
-        profile = %setup.profile,
+        profile,
         access = ?setup.options.max_access,
         toolsets = ?setup.options.toolsets,
         dynamic_toolsets = setup.options.dynamic_toolsets,
@@ -301,8 +157,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         roots = %setup.files.describe_roots(),
         "запуск MCP-сервера Wiki"
     );
-    let server = setup.server()?;
-    let running = server
+    let running = setup
+        .server()?
         .serve(stdio())
         .await
         .context("MCP initialization over stdio failed")?;
@@ -310,214 +166,43 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Логи — только в stderr: stdout занят протоколом MCP.
-pub(crate) fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
-    let filter = match level {
-        Some(level) => EnvFilter::try_new(level)
-            .map_err(|err| anyhow!("invalid --log-level `{level}`: {err}"))?,
-        None => {
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_LEVEL))
+async fn run_http(path: &Path) -> anyhow::Result<()> {
+    let config = HttpConfig::load(path, &HTTP_SPEC)?;
+    init_logging(config.config.limits.log_level.as_deref())?;
+    let setup = HttpSetup::new(config)?;
+    tracing::info!(
+        access = ?setup.options.max_access,
+        toolsets = ?setup.options.toolsets,
+        custom_tools = setup.options.custom_tools.len(),
+        "настройки MCP-сервера Wiki (HTTP)"
+    );
+    let listen = setup.listen;
+    let (server, http) = setup.server()?;
+    http_server::run(server, listen, http).await
+}
+
+/// Фильтр логов: из настроек, иначе `RUST_LOG`, иначе [`DEFAULT_LOG_LEVEL`].
+fn log_filter(level: Option<&str>) -> anyhow::Result<EnvFilter> {
+    match level {
+        Some(level) => {
+            EnvFilter::try_new(level).map_err(|err| anyhow!("invalid `log_level` `{level}`: {err}"))
         }
-    };
+        None => {
+            Ok(EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_LEVEL)))
+        }
+    }
+}
+
+/// Логи — только в stderr: stdout занят протоколом MCP.
+pub fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
     // Повторная инициализация (тесты) не ошибка: остаётся первый подписчик.
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(level)?)
         .try_init();
     Ok(())
-}
-
-/// Всё, что нужно для запуска сервера: настройки ядра, политика файлов и клиент API.
-pub struct Setup {
-    pub profile: String,
-    pub options: ServerOptions,
-    pub files: FilePolicy,
-    pub config: ClientConfig,
-    /// Предупреждение для stderr: права профиля урезаны до одобренных (macOS).
-    pub warning: Option<String>,
-}
-
-impl Setup {
-    /// Читает профиль (токен — из `store`, одобренные права — из `approvals`) и собирает
-    /// настройки сервера.
-    pub fn load(
-        args: &ServeArgs,
-        store: &dyn TokenStore,
-        repo: &ProfileRepo,
-        approvals: Option<&dyn ApprovalStore>,
-    ) -> anyhow::Result<Self> {
-        args.validate()?;
-        let profile_name = args.profile();
-        let profile = load_profile_with(repo, store, profile_name)
-            .with_context(|| format!("cannot load profile `{profile_name}`"))?;
-        let resolved = resolve_access(args, &profile.settings, approvals)?;
-        let mut options = effective_options(args, &profile.settings, &resolved.access)?;
-        options.custom_tools = tools::load(Some(&tools::user_tools_file(repo)), &args.tools_file)?;
-        options.jq = jq_worker::current_runner();
-        let files =
-            FilePolicy::with_defaults(&resolved.access.allow_path).map_err(|err| anyhow!(err))?;
-        // Схема `Authorization` — по типу токена профиля; IAM-токены из источника
-        // получаются при запросах и обновляются по сроку.
-        let (credentials, iam) = match profile.auth {
-            ProfileAuth::Stored(token) => match profile.settings.token_type {
-                TokenType::OAuth => (Some(Credentials::oauth(token)), None),
-                TokenType::Iam => (Some(Credentials::iam(token)), None),
-            },
-            ProfileAuth::Iam(source) => (None, Some(Arc::new(IamTokens::new(source)))),
-        };
-        let mut config = ClientConfig::new(credentials, Some(OrgId::from(&profile.org)))
-            .map_err(|err| anyhow!("cannot configure the Wiki API client: {err}"))?;
-        config.iam = iam;
-        config.timeout = Duration::from_secs(args.timeout);
-        config.max_response_bytes = args.max_response_bytes;
-        Ok(Self {
-            profile: profile_name.to_owned(),
-            options,
-            files,
-            config,
-            warning: resolved.verified.warning(EXE_STEM, profile_name),
-        })
-    }
-
-    pub fn server(self) -> anyhow::Result<WikiServer> {
-        let client = ApiClient::new(self.config)
-            .map_err(|err| anyhow!("cannot create the Wiki API client: {err}"))?;
-        WikiServer::new(client, self.options, self.files).map_err(|err| anyhow!(err))
-    }
-}
-
-/// Всё, что нужно для HTTP-режима: без хранилища; из профиля — только уровень доступа.
-pub struct HttpSetup {
-    pub options: ServerOptions,
-    /// Настройки общего клиента API — без токена и организации: на каждый вызов ядро делает
-    /// копию клиента с данными запроса агента.
-    pub config: ClientConfig,
-    pub listen: SocketAddr,
-    pub http: http_server::HttpOptions,
-}
-
-impl HttpSetup {
-    /// Настройки HTTP-сервера — только из флагов запуска: уровень доступа задаёт оператор
-    /// (`--allow-write`, `--allow-destructive`), профили не читаются.
-    pub fn load(args: &ServeArgs) -> anyhow::Result<Self> {
-        args.validate()?;
-        let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-        let options = ServerOptions {
-            max_access: access_from_flags(args.allow_write, args.allow_destructive),
-            toolsets: (!toolsets.is_empty()).then_some(toolsets),
-            // Сервер не на машине агента: файловых инструментов нет, инструкции — для HTTP.
-            local_machine: false,
-            profile: None,
-            // Только явные файлы: HTTP-режим собирается из флагов, без каталога конфигурации.
-            // Это файлы оператора сервера, а не агента.
-            custom_tools: tools::load(None, &args.tools_file)?,
-            // Фильтры `jq` и здесь выполняются в отдельном процессе: это защита сервера от
-            // зависших фильтров, а не доступ к файлам.
-            jq: jq_worker::current_runner(),
-            // HTTP без сессий: включённые наборы негде хранить между запросами (флаг
-            // `--dynamic-toolsets` с `--http` отклоняет clap).
-            ..ServerOptions::default()
-        };
-        let org = match (&args.org_id, &args.cloud_org_id) {
-            (Some(id), _) => Some(server_org(OrgKind::Yandex360, id, "--org-id")?),
-            (None, Some(id)) => Some(server_org(OrgKind::Cloud, id, "--cloud-org-id")?),
-            (None, None) => None,
-        };
-        let listen = match args.listen {
-            Some(listen) => listen,
-            None => http_server::DEFAULT_LISTEN
-                .parse()
-                .context("invalid default listen address")?,
-        };
-        let http = http_server::HttpOptions {
-            allowed_hosts: http_server::allowed_hosts(listen, &args.allowed_host),
-            allowed_origins: args.allowed_origin.clone(),
-            org,
-            max_request_bytes: args
-                .max_request_bytes
-                .unwrap_or(http_server::DEFAULT_MAX_REQUEST_BYTES),
-        };
-        // Организацию в каждый вызов подставляет слой HTTP (из заголовка запроса или флага).
-        let mut config = ClientConfig::new(None, None)
-            .map_err(|err| anyhow!("cannot configure the Wiki API client: {err}"))?;
-        config.timeout = Duration::from_secs(args.timeout);
-        config.max_response_bytes = args.max_response_bytes;
-        Ok(Self {
-            options,
-            config,
-            listen,
-            http,
-        })
-    }
-
-    pub fn server(self) -> anyhow::Result<(WikiServer, http_server::HttpOptions)> {
-        let client = ApiClient::new(self.config)
-            .map_err(|err| anyhow!("cannot create the Wiki API client: {err}"))?;
-        let server = WikiServer::with_token_source(
-            client,
-            self.options,
-            FilePolicy::disabled(),
-            http_server::token_source(),
-        )
-        .map_err(|err| anyhow!(err))?
-        .with_upload_urls(http_server::upload_urls(&self.http)?);
-        Ok((server, self.http))
-    }
-}
-
-/// Организация из флага сервера; значение в текст ошибки не попадает.
-fn server_org(kind: OrgKind, id: &str, flag: &str) -> anyhow::Result<OrgId> {
-    let org = Organization::new(kind, id).map_err(|err| anyhow!("{flag}: {err}"))?;
-    Ok(OrgId::from(&org))
-}
-
-/// Откуда взят уровень доступа или наборы.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Flags,
-    Profile,
-    Default,
-}
-
-impl Source {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Flags => "from command-line flags",
-            Self::Profile => "from the profile",
-            Self::Default => "default",
-        }
-    }
-}
-
-/// Права сервера: права профиля, урезанные до одобренных (macOS), затем суженные флагами.
-/// Флаг сверх прав профиля — ошибка с подсказкой, где меняются права.
-fn resolve_access(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-    approvals: Option<&dyn ApprovalStore>,
-) -> anyhow::Result<Resolved> {
-    resolve_with_hint(
-        args.profile(),
-        approvals,
-        &settings.access(),
-        &args.access_request(),
-    )
-}
-
-fn resolve_with_hint(
-    profile: &str,
-    approvals: Option<&dyn ApprovalStore>,
-    configured: &ProfileAccess,
-    request: &AccessRequest,
-) -> anyhow::Result<Resolved> {
-    approval::resolve_with(approvals, profile, configured, request).map_err(|err| {
-        anyhow!(
-            "{err}. The access of profile `{profile}` is changed with `wiki-mcp ui`; \
-             registrations made by older versions with access flags are updated by \
-             `wiki-mcp connect`"
-        )
-    })
 }
 
 /// Уровень доступа ядра по уровню из mcp-kit.
@@ -529,237 +214,209 @@ pub fn api_level(level: mcp_kit::AccessLevel) -> AccessLevel {
     }
 }
 
-/// Откуда взяты права: из флагов (сужены), из профиля или по умолчанию (только чтение).
-fn access_source(args: &ServeArgs, settings: &ProfileSettings) -> Source {
-    let request = args.access_request();
-    if request.level.is_some() || !request.allow_path.is_empty() {
-        Source::Flags
-    } else if settings.access().is_read_only() {
-        Source::Default
-    } else {
-        Source::Profile
-    }
-}
-
-/// Наборы: `--toolsets`, если задан, иначе из профиля; пусто — наборы по умолчанию (`None`).
-fn effective_toolsets(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-) -> anyhow::Result<(Option<Vec<String>>, Source)> {
-    let cli = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-    if !cli.is_empty() {
-        return Ok((Some(cli), Source::Flags));
-    }
-    let saved =
-        normalize_toolsets(&settings.toolsets).map_err(|err| anyhow!("profile settings: {err}"))?;
-    Ok(if saved.is_empty() {
-        (None, Source::Default)
-    } else {
-        (Some(saved), Source::Profile)
-    })
-}
-
-fn effective_options(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-    access: &ProfileAccess,
+/// Настройки ядра, общие для stdio и HTTP. `user_tools` — файл пользователя `tools.toml`
+/// (только stdio).
+fn server_options(
+    config: &ProfileConfig,
+    user_tools: Option<&Path>,
 ) -> anyhow::Result<ServerOptions> {
-    let (toolsets, _) = effective_toolsets(args, settings)?;
+    let toolsets = normalize_toolsets(&config.toolsets).map_err(|err| anyhow!(err))?;
     Ok(ServerOptions {
-        max_access: api_level(access.level),
-        toolsets,
-        dynamic_toolsets: args.dynamic_toolsets,
-        local_machine: true,
-        profile: Some(args.profile().to_owned()),
-        // Пользовательские инструменты и исполнитель `jq` заполняет `Setup::load`.
+        max_access: api_level(config.access.level),
+        toolsets: (!toolsets.is_empty()).then_some(toolsets),
+        dynamic_toolsets: config.dynamic_toolsets,
+        custom_tools: tools::load(user_tools, &config.tools_file)?,
+        jq: jq_worker::current_runner(),
         ..ServerOptions::default()
     })
 }
 
-/// `serve --status`: действующие настройки сервера без запуска и без запросов к API.
-/// Значение токена не выводится: печатается только, сохранён ли он.
-pub fn status(
-    store: &dyn TokenStore,
+/// Настройки ядра и политика файлов stdio-сервера. Ошибка — с такими настройками сервер не
+/// запустится. Сеть, токен и одобрение не нужны.
+pub fn local_options(
+    config: &ProfileConfig,
     repo: &ProfileRepo,
-    approvals: Option<&dyn ApprovalStore>,
-    args: &ServeArgs,
-    ui: &mut dyn Ui,
-) -> anyhow::Result<()> {
-    args.validate()?;
-    let profile = args.profile();
-    let settings = repo.get(profile)?.unwrap_or_default();
-    let source = settings.refreshing_source();
-    let token_line = match source {
-        None if store.contains(profile)? => Ok(format!(
-            "stored in the system keychain (service `{KEYRING_SERVICE}`)"
-        )),
-        None => Err(format!(
-            "not found; store it with `wiki-mcp auth login --profile {profile}`"
-        )),
-        Some(IamSourceKind::Yc) => match settings.yc_command() {
-            Ok(command) => Ok(format!(
-                "not stored; IAM tokens from `{}` when needed, kept in memory only",
-                command.display()
-            )),
-            Err(err) => Err(format!("invalid yc settings: {err:#}")),
-        },
-        Some(_) => match store.get_service_account_key(profile) {
-            Ok(key) => Ok(format!(
-                "not stored; IAM tokens for service account key `{}` of `{}` (key in the \
-                 system keychain, account `{}`) when needed, kept in memory only",
-                key.id(),
-                key.service_account_id(),
-                service_account_key_account(profile)
-            )),
-            Err(err) => Err(err.to_string()),
-        },
-    };
-    let has_token = token_line.is_ok();
-    let resolved = resolve_access(args, &settings, approvals)?;
-    let access = api_level(resolved.access.level);
-    let access_source = access_source(args, &settings);
-    let (toolsets, toolsets_source) = effective_toolsets(args, &settings)?;
-    let tools_file = tools::user_tools_file(repo);
-    let options = ServerOptions {
-        max_access: access,
-        toolsets,
-        dynamic_toolsets: args.dynamic_toolsets,
-        custom_tools: tools::load(Some(&tools_file), &args.tools_file)?,
-        local_machine: true,
-        profile: Some(profile.to_owned()),
-        ..ServerOptions::default()
-    };
-    let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
-    let files =
-        FilePolicy::with_defaults(&resolved.access.allow_path).map_err(|err| anyhow!(err))?;
+) -> anyhow::Result<(ServerOptions, FilePolicy)> {
+    config.validate().map_err(|err| anyhow!(err))?;
+    log_filter(config.limits.log_level.as_deref())?;
+    let options = server_options(config, Some(&tools::user_tools_file(repo)))?;
+    let access = config.access.canonicalized()?;
+    let files = FilePolicy::with_defaults(&access.allow_path).map_err(|err| anyhow!(err))?;
+    Ok((options, files))
+}
 
-    ui.say(&format!("Profile:   {profile}"));
-    ui.say(&format!(
-        "Token:     {}",
-        token_line.unwrap_or_else(|err| err)
-    ));
-    ui.say(&format!(
-        "Type:      {} (Authorization: {})",
-        settings.token_type.label(),
-        settings.token_type.auth_scheme()
-    ));
-    ui.say(&format!(
-        "Org:       {}",
-        settings.org.as_ref().map_or_else(
-            || format!("not set; set it with `wiki-mcp auth login --profile {profile}`"),
-            ToString::to_string
-        )
-    ));
-    ui.say(&format!(
-        "Access:    {} ({}; {})",
-        access_name(access),
-        access_description(access),
-        access_source.label()
-    ));
-    ui.say(&format!(
-        "Approval:  {}",
-        approval_text(&resolved.verified.state)
-    ));
-    if let Some(warning) = resolved.verified.warning(EXE_STEM, profile) {
-        ui.say(&format!("Warning:   {warning}"));
-    }
-    let enabled = registry.enabled_toolsets();
-    let toolsets_text = if enabled.len() == wiki_api::spec::toolsets().len() {
-        ALL_TOOLSETS.to_owned()
-    } else if enabled.is_empty() {
-        "none".to_owned()
-    } else {
-        enabled.join(",")
-    };
-    ui.say(&format!(
-        "Toolsets:  {toolsets_text} ({})",
-        toolsets_source.label()
-    ));
-    let disabled: Vec<&str> = wiki_api::spec::toolsets()
-        .iter()
-        .map(|toolset| toolset.slug)
-        .filter(|slug| !enabled.iter().any(|name| name == slug))
-        .collect();
-    if !disabled.is_empty() {
-        // В динамическом режиме остальные наборы включает сам агент.
-        let hint = if options.dynamic_toolsets {
-            "the agent enables them with enable_toolset".to_owned()
-        } else {
-            format!(
-                "enable with --toolsets; default: {}",
-                default_toolsets().join(",")
-            )
+/// Настройки клиента API.
+fn client_config(
+    credentials: Option<Credentials>,
+    org: Option<OrgId>,
+    limits: &Limits,
+) -> anyhow::Result<ClientConfig> {
+    let mut client = ClientConfig::new(credentials, org)
+        .map_err(|err| anyhow!("cannot configure the Wiki API client: {err}"))?;
+    client.timeout = Duration::from_secs(limits.timeout_secs());
+    client.max_response_bytes = limits.response_bytes();
+    Ok(client)
+}
+
+fn api_client(config: ClientConfig) -> anyhow::Result<ApiClient> {
+    ApiClient::new(config).map_err(|err| anyhow!("cannot create the Wiki API client: {err}"))
+}
+
+/// Всё, что нужно для запуска сервера профиля: настройки ядра, политика файлов и клиент API.
+pub struct Setup {
+    pub options: ServerOptions,
+    pub files: FilePolicy,
+    pub client: ClientConfig,
+    /// Предупреждение для stderr: права профиля урезаны до одобренных (macOS).
+    pub warning: Option<String>,
+}
+
+impl Setup {
+    /// Собирает сервер профиля `profile` с настройками `settings` (токен — из `store`,
+    /// одобренные права — из `approvals`). `call` и `ui` передают сюда
+    /// [`ProfileSettings::for_console`].
+    pub fn load(
+        profile: &str,
+        settings: &ProfileSettings,
+        repo: &ProfileRepo,
+        store: &dyn TokenStore,
+        approvals: Option<&dyn ApprovalStore>,
+    ) -> anyhow::Result<Self> {
+        let mut config = settings.config();
+        let invalid = || format!("invalid settings of profile `{profile}`");
+        let verified =
+            approval::verify(approvals, profile, &config.access).with_context(invalid)?;
+        let warning = verified.warning(EXE_STEM, profile);
+        config.access = verified.effective;
+        let (mut options, files) = local_options(&config, repo).with_context(invalid)?;
+        options.profile = Some(profile.to_owned());
+
+        let (org, auth) = load_account(profile, settings, store)
+            .with_context(|| format!("cannot load profile `{profile}`"))?;
+        // Схема `Authorization` — по типу токена профиля; IAM-токены из источника
+        // получаются при запросах и обновляются по сроку.
+        let (credentials, iam) = match auth {
+            ProfileAuth::Stored(token) => match settings.token_type {
+                TokenType::OAuth => (Some(Credentials::oauth(token)), None),
+                TokenType::Iam => (Some(Credentials::iam(token)), None),
+            },
+            ProfileAuth::Iam(source) => (None, Some(Arc::new(IamTokens::new(source)))),
         };
-        ui.say(&format!("Disabled:  {} ({hint})", disabled.join(",")));
+        let mut client = client_config(credentials, Some(OrgId::from(&org)), &config.limits)?;
+        client.iam = iam;
+        Ok(Self {
+            options,
+            files,
+            client,
+            warning,
+        })
     }
-    ui.say(&format!(
-        "Dynamic:   {}",
-        if options.dynamic_toolsets {
-            format!("on ({})", Source::Flags.label())
-        } else {
-            "off".to_owned()
-        }
-    ));
-    ui.say(&format!("Tools:     {}", registry.len()));
-    let custom_registered = options
-        .custom_tools
-        .iter()
-        .filter(|tool| registry.get(&tool.name).is_some())
-        .count();
-    ui.say(&format!(
-        "Custom:    {} defined, {custom_registered} registered (user file: {}{})",
-        options.custom_tools.len(),
-        tools_file.display(),
-        if tools_file.exists() {
-            ""
-        } else {
-            ", not found"
-        }
-    ));
-    ui.say(&format!("Files:     {}", files.describe_roots()));
-    ui.say(&format!("Profiles:  {}", repo.path().display()));
-    if !has_token || settings.org.is_none() {
-        ui.say("The server cannot start until the profile has a token and an organization.");
-    }
-    Ok(())
-}
 
-/// Состояние одобрения для `serve --status`.
-pub fn approval_text(state: &ApprovalState) -> String {
-    match state {
-        ApprovalState::NotRequired => {
-            "not used on this platform (the token's rights in Wiki limit the access)".to_owned()
-        }
-        ApprovalState::ReadOnly => "not needed (read-only)".to_owned(),
-        ApprovalState::Approved => "approved on this Mac".to_owned(),
-        ApprovalState::Missing => "not approved on this Mac".to_owned(),
-        ApprovalState::Exceeds { approved } => {
-            format!("only `{}` is approved on this Mac", approved.summary())
-        }
-        ApprovalState::Unavailable(reason) => format!("cannot read the keychain: {reason}"),
+    pub fn server(self) -> anyhow::Result<WikiServer> {
+        WikiServer::new(api_client(self.client)?, self.options, self.files)
+            .map_err(|err| anyhow!(err))
     }
 }
 
-fn access_description(access: AccessLevel) -> &'static str {
-    match access {
-        AccessLevel::Read => "read tools only",
-        AccessLevel::Write => "read and write tools, no delete",
-        AccessLevel::Destructive => "read, write and delete tools",
+/// Что есть в файле HTTP-сервера кроме общего: своих токенов доступа нет (клиент присылает
+/// токен Wiki), локальные файлы недоступны.
+const HTTP_SPEC: HttpSpec = HttpSpec {
+    tokens: false,
+    token_options: &[],
+    files: false,
+};
+
+/// Поля Wiki в файле HTTP-сервера: организация, за которой он закреплён.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpFields {
+    org_id: Option<String>,
+    cloud_org_id: Option<String>,
+}
+
+impl HttpFields {
+    /// Организация сервера. Значение в текст ошибки не попадает.
+    fn org(&self) -> anyhow::Result<Option<OrgId>> {
+        let (kind, id, field) = match (&self.org_id, &self.cloud_org_id) {
+            (Some(_), Some(_)) => bail!("`org_id` and `cloud_org_id` cannot be used together"),
+            (Some(id), None) => (OrgKind::Yandex360, id, "org_id"),
+            (None, Some(id)) => (OrgKind::Cloud, id, "cloud_org_id"),
+            (None, None) => return Ok(None),
+        };
+        let org = Organization::new(kind, id).map_err(|err| anyhow!("`{field}`: {err}"))?;
+        Ok(Some(OrgId::from(&org)))
+    }
+}
+
+/// Всё, что нужно для HTTP-режима: только из файла, без профиля и хранилища.
+pub struct HttpSetup {
+    pub options: ServerOptions,
+    /// Настройки общего клиента API — без токена и организации: на каждый вызов ядро делает
+    /// копию клиента с данными запроса агента.
+    pub client: ClientConfig,
+    pub listen: SocketAddr,
+    pub http: http_server::HttpOptions,
+}
+
+impl HttpSetup {
+    pub fn new(config: HttpConfig<HttpFields>) -> anyhow::Result<Self> {
+        let options = ServerOptions {
+            // Сервер не на машине агента: файловых инструментов нет, инструкции — для HTTP.
+            local_machine: false,
+            // Файл пользователя `tools.toml` здесь не читается.
+            ..server_options(&config.config, None)?
+        };
+        let listen = match config.listen {
+            Some(listen) => listen,
+            None => http_server::DEFAULT_LISTEN
+                .parse()
+                .context("invalid default listen address")?,
+        };
+        let http = http_server::HttpOptions {
+            allowed_hosts: http_server::allowed_hosts(listen, &config.allowed_hosts),
+            org: config.service.org()?,
+            allowed_origins: config.allowed_origins,
+            max_request_bytes: config
+                .max_request_bytes
+                .unwrap_or(http_server::DEFAULT_MAX_REQUEST_BYTES),
+        };
+        Ok(Self {
+            options,
+            // Токен и организацию в каждый вызов подставляет слой HTTP.
+            client: client_config(None, None, &config.config.limits)?,
+            listen,
+            http,
+        })
+    }
+
+    pub fn server(self) -> anyhow::Result<(WikiServer, http_server::HttpOptions)> {
+        let server = WikiServer::with_token_source(
+            api_client(self.client)?,
+            self.options,
+            FilePolicy::disabled(),
+            http_server::token_source(),
+        )
+        .map_err(|err| anyhow!(err))?
+        .with_upload_urls(http_server::upload_urls(&self.http)?);
+        Ok((server, self.http))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use mcp_kit::ProfileAccess;
+    use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
     use rmcp::model::CallToolRequestParams;
     use serde_json::json;
     use wiki_api::ApiToken;
     use wiki_api::auth::MemoryStore;
+    use wiki_api::service_account::ServiceAccountKey;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::ui::testing::ScriptedUi;
+    use crate::profiles::IamSourceKind;
 
     #[derive(Debug, Parser)]
     struct Wrapper {
@@ -767,41 +424,58 @@ mod tests {
         serve: ServeArgs,
     }
 
-    fn try_parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
-        let mut argv = vec!["serve"];
-        argv.extend_from_slice(args);
-        Wrapper::try_parse_from(argv).map(|w| w.serve)
-    }
-
-    fn parse(args: &[&str]) -> ServeArgs {
-        try_parse(args).unwrap()
+    fn parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
+        Wrapper::try_parse_from([&["serve"], args].concat()).map(|w| w.serve)
     }
 
     #[test]
-    fn http_flags() {
-        let args = parse(&[
-            "--http",
-            "--listen",
-            "0.0.0.0:9000",
-            "--allowed-host",
-            "mcp.example.com",
-            "--allowed-origin",
-            "http://localhost:6274",
-            "--allow-destructive",
-            "--toolsets",
-            "pages,access",
-            "--cloud-org-id",
-            "bpf-1",
-            "--max-request-bytes",
-            "4096",
-        ]);
-        let setup = HttpSetup::load(&args).unwrap();
+    fn only_profile_or_http_config() {
+        let args = parse(&["--profile", "ci"]).unwrap();
+        assert_eq!(args.profile.as_deref(), Some("ci"));
+        let args = parse(&["--http-config", "/etc/wiki-mcp/http.toml"]).unwrap();
+        assert_eq!(
+            args.http_config.as_deref(),
+            Some(Path::new("/etc/wiki-mcp/http.toml"))
+        );
+        let err = parse(&["--http-config", "http.toml", "--profile", "ci"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
+    }
+
+    fn http(text: &str) -> anyhow::Result<HttpSetup> {
+        HttpSetup::new(HttpConfig::parse(text, &HTTP_SPEC)?)
+    }
+
+    fn http_error(text: &str) -> String {
+        format!("{:#}", http(text).err().unwrap())
+    }
+
+    #[test]
+    fn http_settings_come_from_the_file() {
+        let setup = http(
+            r#"
+listen = "0.0.0.0:9000"
+allowed_hosts = ["mcp.example.com"]
+allowed_origins = ["http://localhost:6274"]
+access = "destructive"
+toolsets = ["pages", "access"]
+cloud_org_id = "bpf-1"
+max_request_bytes = 4096
+timeout = 5
+max_response_bytes = 1000
+"#,
+        )
+        .unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Destructive);
         assert_eq!(
             setup.options.toolsets,
             Some(vec!["pages".to_owned(), "access".to_owned()])
         );
         assert!(!setup.options.local_machine);
+        assert!(!setup.options.dynamic_toolsets);
         assert_eq!(setup.options.profile, None);
         assert_eq!(setup.listen, "0.0.0.0:9000".parse().unwrap());
         assert_eq!(
@@ -811,90 +485,87 @@ mod tests {
         assert_eq!(setup.http.allowed_origins, ["http://localhost:6274"]);
         assert_eq!(setup.http.org, Some(OrgId::Cloud("bpf-1".into())));
         assert_eq!(setup.http.max_request_bytes, 4096);
+        assert_eq!(setup.client.timeout, Duration::from_secs(5));
+        assert_eq!(setup.client.max_response_bytes, 1000);
         // У общего клиента нет ни токена, ни организации: они приходят с каждым запросом.
-        assert!(setup.config.credentials.is_none());
-        assert!(setup.config.org.is_none());
+        assert!(setup.client.credentials.is_none());
+        assert!(setup.client.org.is_none());
         let (server, _) = setup.server().unwrap();
         assert!(server.instructions().contains("HTTP mode"));
         assert!(!server.registry().local_files());
-
-        let defaults = HttpSetup::load(&parse(&["--http"])).unwrap();
-        assert_eq!(defaults.listen, "127.0.0.1:8767".parse().unwrap());
-        assert_eq!(defaults.options.max_access, AccessLevel::Read);
-        assert_eq!(defaults.options.toolsets, None);
-        assert_eq!(defaults.http.org, None);
-        assert_eq!(defaults.http.allowed_origins, Vec::<String>::new());
-        assert_eq!(defaults.http.max_request_bytes, 1024 * 1024);
-
-        let org = HttpSetup::load(&parse(&["--http", "--org-id", " 12345 "])).unwrap();
-        assert_eq!(org.http.org, Some(OrgId::Yandex360("12345".into())));
-        let err = HttpSetup::load(&parse(&["--http", "--org-id", "a/b"]))
-            .err()
-            .unwrap();
-        assert!(err.to_string().starts_with("--org-id: "), "{err}");
-        assert!(!err.to_string().contains("a/b"), "{err}");
-        let err = HttpSetup::load(&parse(&["--http", "--max-request-bytes", "0"]))
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("--max-request-bytes"), "{err}");
-        let err = HttpSetup::load(&parse(&["--http", "--toolsets", "repos"]))
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("unknown toolset"), "{err}");
     }
 
-    /// HTTP-режим профилей не читает: уровень задают только флаги оператора
-    /// (`HttpSetup::load` не получает ни профилей, ни хранилища одобрений).
+    /// Подсказки агенту в HTTP-режиме называют файл настроек, а не профиль и `ui`.
     #[test]
-    fn http_access_comes_from_the_flags_only() {
-        let setup = HttpSetup::load(&parse(&["--http"])).unwrap();
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
-        let setup = HttpSetup::load(&parse(&["--http", "--allow-write"])).unwrap();
+    fn http_instructions_point_to_the_file() {
+        let setup = http("access = \"write\"").unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Write);
-        // Подсказки агенту в HTTP-режиме называют флаги, а не профиль.
         let (server, _) = setup.server().unwrap();
         let instructions = server.instructions();
-        assert!(
-            instructions.contains("--allow-destructive"),
-            "{instructions}"
-        );
+        assert!(instructions.contains("HTTP config file"), "{instructions}");
         assert!(!instructions.contains("wiki-mcp ui"), "{instructions}");
     }
 
     #[test]
-    fn http_rejects_local_only_flags() {
-        for extra in [
-            &["--profile", "codex"][..],
-            &["--allow-path", "/tmp"][..],
-            &["--status"][..],
-            &["--org-id", "1", "--cloud-org-id", "2"][..],
+    fn http_defaults() {
+        let setup = http("").unwrap();
+        assert_eq!(setup.listen, "127.0.0.1:8767".parse().unwrap());
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert_eq!(setup.options.toolsets, None);
+        assert!(setup.options.custom_tools.is_empty());
+        assert_eq!(setup.http.org, None);
+        assert_eq!(setup.http.allowed_origins, Vec::<String>::new());
+        assert_eq!(setup.http.max_request_bytes, 1024 * 1024);
+        assert_eq!(setup.client.timeout, Duration::from_secs(60));
+        assert_eq!(setup.client.max_response_bytes, 256 * 1024);
+    }
+
+    #[test]
+    fn http_file_is_checked() {
+        let org = http("org_id = \" 12345 \"").unwrap().http.org;
+        assert_eq!(org, Some(OrgId::Yandex360("12345".into())));
+        let err = http_error("org_id = \"a/b\"");
+        assert!(err.starts_with("`org_id`: "), "{err}");
+        assert!(!err.contains("a/b"), "{err}");
+        let err = http_error("org_id = \"1\"\ncloud_org_id = \"2\"");
+        assert!(err.contains("cannot be used together"), "{err}");
+        let err = http_error("toolsets = [\"repos\"]");
+        assert!(err.contains("unknown toolset `repos`"), "{err}");
+        assert!(http_error("max_request_bytes = 0").contains("max_request_bytes"));
+        assert!(http_error("timeout = 0").contains("timeout"));
+        // Того, что есть только у stdio, в файле нет: профиль, каталоги, наборы по запросу,
+        // токены доступа сервера.
+        for text in [
+            "profile = \"ci\"",
+            "allow_path = [\"/tmp\"]",
+            "dynamic_toolsets = true",
+            "[[tokens]]\nname = \"a\"\nsha256 = \"b\"",
+            "listen = \"localhost:80\"",
         ] {
-            let mut argv = vec!["--http"];
-            argv.extend_from_slice(extra);
-            let err = try_parse(&argv).unwrap_err();
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "{err}"
-            );
+            http_error(text);
         }
-        // Флаги HTTP без --http — ошибка, а не молчаливое игнорирование.
-        for flag in [
-            &["--listen", "127.0.0.1:1"][..],
-            &["--allowed-origin", "http://x"][..],
-            &["--allowed-host", "x"][..],
-            &["--org-id", "1"][..],
-            &["--cloud-org-id", "1"][..],
-            &["--max-request-bytes", "1"][..],
-        ] {
-            let err = try_parse(flag).unwrap_err();
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "{err}"
-            );
-        }
-        assert!(try_parse(&["--http", "--listen", "localhost:80"]).is_err());
+    }
+
+    /// Пример для `compose.yaml` и файл образа по умолчанию разбираются, а сам по себе образ
+    /// даёт только чтение.
+    #[test]
+    fn shipped_http_files_are_valid() {
+        let example = http(include_str!("../../../../http.example.toml")).unwrap();
+        assert_eq!(example.options.max_access, AccessLevel::Read);
+        assert!(example.http.allowed_hosts.contains(&"wiki-mcp".into()));
+
+        let image = http(include_str!("../../../../docker/http.toml")).unwrap();
+        assert_eq!(image.listen, "0.0.0.0:8767".parse().unwrap());
+        assert_eq!(image.options.max_access, AccessLevel::Read);
+        assert_eq!(image.http.org, None);
+    }
+
+    #[test]
+    fn log_filter_is_checked() {
+        assert!(log_filter(None).is_ok());
+        assert!(log_filter(Some("wiki_mcp_core=debug,info")).is_ok());
+        let err = log_filter(Some("wiki=loud")).unwrap_err().to_string();
+        assert!(err.contains("`log_level` `wiki=loud`"), "{err}");
     }
 
     fn settings(write: bool, destructive: bool, toolsets: &[&str]) -> ProfileSettings {
@@ -907,143 +578,148 @@ mod tests {
         }
     }
 
-    fn options(args: &[&str], saved: &ProfileSettings) -> ServerOptions {
-        try_options(args, saved).unwrap()
+    /// Профиль `ci` во временном каталоге и токены в памяти: системный keychain не трогаем.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        repo: ProfileRepo,
+        store: MemoryStore,
     }
 
-    fn try_options(args: &[&str], saved: &ProfileSettings) -> anyhow::Result<ServerOptions> {
-        let args = parse(args);
-        let resolved = resolve_access(&args, saved, None)?;
-        effective_options(&args, saved, &resolved.access)
-    }
-
-    /// Профиль во временном каталоге и токен в памяти: системный keychain не трогаем.
-    fn fixture(
-        saved: Option<ProfileSettings>,
-        token: bool,
-    ) -> (tempfile::TempDir, ProfileRepo, MemoryStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        let store = MemoryStore::new();
-        if let Some(saved) = saved {
-            repo.upsert("ci", saved).unwrap();
+    impl Fixture {
+        fn new(token: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = MemoryStore::new();
+            if token {
+                store.set("ci", &ApiToken::new("serve-test-token")).unwrap();
+            }
+            Self {
+                repo: ProfileRepo::in_dir(dir.path().join("config")),
+                dir,
+                store,
+            }
         }
-        if token {
-            store.set("ci", &ApiToken::new("serve-test-token")).unwrap();
-        }
-        (dir, repo, store)
-    }
 
-    fn status_text(args: &[&str], repo: &ProfileRepo, store: &MemoryStore) -> String {
-        let mut ui = ScriptedUi::default();
-        status(store, repo, None, &parse(args), &mut ui).unwrap();
-        ui.text()
+        fn load_with(
+            &self,
+            settings: &ProfileSettings,
+            approvals: Option<&dyn ApprovalStore>,
+        ) -> anyhow::Result<Setup> {
+            Setup::load("ci", settings, &self.repo, &self.store, approvals)
+        }
+
+        fn load(&self, settings: &ProfileSettings) -> anyhow::Result<Setup> {
+            self.load_with(settings, None)
+        }
+
+        fn error(&self, settings: &ProfileSettings) -> String {
+            format!("{:#}", self.load(settings).err().unwrap())
+        }
+
+        fn write(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.repo.path().with_file_name(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
     }
 
     #[test]
     fn defaults() {
-        let args = parse(&[]);
-        assert_eq!(args.profile(), "default");
-        assert_eq!(args.timeout, 60);
-        assert_eq!(args.max_response_bytes, 256 * 1024);
-        assert!(!args.status);
-        assert!(args.allow_path.is_empty());
-        let args = parse(&["--allow-path", "/a", "--allow-path", "/b"]);
-        assert_eq!(args.allow_path, [PathBuf::from("/a"), PathBuf::from("/b")]);
-        let opts = options(&[], &ProfileSettings::default());
-        assert_eq!(opts.max_access, AccessLevel::Read);
-        assert_eq!(opts.toolsets, None);
-        assert_eq!(opts.profile.as_deref(), Some("default"));
-        assert!(opts.local_machine);
+        let setup = Fixture::new(true)
+            .load(&settings(false, false, &[]))
+            .unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert_eq!(setup.options.toolsets, None);
+        assert_eq!(setup.options.profile.as_deref(), Some("ci"));
+        assert!(setup.options.local_machine);
+        assert!(!setup.options.dynamic_toolsets);
+        assert!(setup.options.custom_tools.is_empty());
+        assert_eq!(setup.client.timeout, Duration::from_secs(60));
+        assert_eq!(setup.client.max_response_bytes, 256 * 1024);
+        assert_eq!(setup.warning, None);
     }
 
     #[test]
-    fn flags_narrow_access_and_win_for_toolsets() {
-        let saved = settings(true, true, &["pages"]);
-        let opts = options(&[], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Destructive);
-        assert_eq!(opts.toolsets, Some(vec!["pages".to_owned()]));
+    fn everything_comes_from_the_profile() {
+        let fixture = Fixture::new(true);
+        let root = fixture.dir.path().canonicalize().unwrap();
+        let saved = ProfileSettings {
+            allow_path: vec![root.clone()],
+            dynamic_toolsets: true,
+            timeout: Some(5),
+            max_response_bytes: Some(1000),
+            log_level: Some("debug".into()),
+            ..settings(true, false, &["grids"])
+        };
+        let setup = fixture.load(&saved).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Write);
+        assert_eq!(setup.options.toolsets, Some(vec!["grids".to_owned()]));
+        assert!(setup.options.dynamic_toolsets);
+        assert_eq!(setup.client.timeout, Duration::from_secs(5));
+        assert_eq!(setup.client.max_response_bytes, 1000);
+        // На Windows canonicalize даёт verbatim-путь (`\\?\C:\…`), а в выводе он без префикса.
+        let shown = root.display().to_string();
+        let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+        let roots = setup.files.describe_roots();
+        assert!(roots.contains(shown), "{roots}");
 
-        let opts = options(&["--allow-write", "--toolsets", "grids,access"], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Write);
+        // В консоли включать наборы по запросу некому: сразу доступны все.
+        let setup = fixture.load(&saved.clone().for_console()).unwrap();
+        assert!(!setup.options.dynamic_toolsets);
         assert_eq!(
-            opts.toolsets,
-            Some(vec!["grids".to_owned(), "access".to_owned()])
+            setup.options.toolsets.unwrap().len(),
+            wiki_api::spec::toolsets().len()
         );
-
-        // --allow-destructive без --allow-write — удаление и запись.
-        let opts = options(&["--allow-destructive"], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Destructive);
-
-        // Флаги не расширяют права профиля.
-        let read_only = settings(false, false, &[]);
-        let err = try_options(&["--allow-write"], &read_only).unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("profile allows only `read`"), "{text}");
-        assert!(
-            text.contains("access of profile `default` is changed with `wiki-mcp ui`"),
-            "{text}"
-        );
-        let write = settings(true, false, &[]);
-        assert!(try_options(&["--allow-destructive"], &write).is_err());
-
-        let all = options(&["--toolsets", "all"], &saved);
+        // Без наборов по запросу — наборы профиля.
+        let setup = fixture
+            .load(&settings(false, false, &["access"]).for_console())
+            .unwrap();
+        assert_eq!(setup.options.toolsets, Some(vec!["access".to_owned()]));
+        let setup = fixture.load(&settings(false, false, &["all"])).unwrap();
         assert_eq!(
-            all.toolsets.unwrap().len(),
+            setup.options.toolsets.unwrap().len(),
             wiki_api::spec::toolsets().len()
         );
     }
 
     #[test]
-    fn allow_path_comes_from_profile_and_flags_narrow_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let inner = root.join("inner");
-        std::fs::create_dir(&inner).unwrap();
-        let saved = ProfileSettings {
-            allow_path: vec![root.clone()],
-            ..settings(false, false, &[])
-        };
-        let args = parse(&[]);
-        let resolved = resolve_access(&args, &saved, None).unwrap();
-        assert_eq!(resolved.access.allow_path, vec![root.clone()]);
-        let args = parse(&["--allow-path", inner.to_str().unwrap()]);
-        let resolved = resolve_access(&args, &saved, None).unwrap();
-        assert_eq!(resolved.access.allow_path, vec![inner]);
-        let other = tempfile::tempdir().unwrap();
-        let args = parse(&["--allow-path", other.path().to_str().unwrap()]);
-        let err = resolve_access(&args, &saved, None).unwrap_err();
-        assert!(
-            err.to_string().contains("not inside a directory allowed"),
-            "{err}"
-        );
+    fn profile_access_combinations() {
+        let fixture = Fixture::new(true);
+        for (write, destructive, level) in [
+            (false, false, AccessLevel::Read),
+            (true, false, AccessLevel::Write),
+            // Профиль, написанный вручную, без allow_write: удаление подразумевает запись.
+            (false, true, AccessLevel::Destructive),
+            (true, true, AccessLevel::Destructive),
+        ] {
+            let setup = fixture.load(&settings(write, destructive, &[])).unwrap();
+            assert_eq!(
+                setup.options.max_access, level,
+                "write={write} destructive={destructive}"
+            );
+        }
     }
 
     #[test]
     fn unapproved_access_runs_read_only_with_a_warning() {
-        use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
-
-        let (_dir, repo, store) = fixture(Some(settings(true, true, &[])), true);
+        let fixture = Fixture::new(true);
+        let root = fixture.dir.path().canonicalize().unwrap();
+        let saved = ProfileSettings {
+            allow_path: vec![root.clone()],
+            ..settings(true, true, &[])
+        };
         let approvals = MemoryApprovals::default();
-        let setup = Setup::load(
-            &parse(&["--profile", "ci"]),
-            &store,
-            &repo,
-            Some(&approvals),
-        )
-        .unwrap();
+        let setup = fixture.load_with(&saved, Some(&approvals)).unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Read);
+        let outside = FilePolicy::with_defaults(&[]).unwrap().describe_roots();
+        assert_eq!(setup.files.describe_roots(), outside);
         let warning = setup.warning.unwrap();
         assert!(warning.contains("not approved on this Mac"), "{warning}");
         assert!(warning.contains("wiki-mcp ui"), "{warning}");
-        // Старая регистрация с флагами в пределах профиля запускается, но на чтение.
-        let setup = Setup::load(
-            &parse(&["--profile", "ci", "--allow-destructive"]),
-            &store,
-            &repo,
-            Some(&approvals),
-        )
-        .unwrap();
+        // `call` и `ui` ограничены так же.
+        let setup = fixture
+            .load_with(&saved.clone().for_console(), Some(&approvals))
+            .unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Read);
 
         approvals
@@ -1052,214 +728,50 @@ mod tests {
                 &ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]),
             )
             .unwrap();
-        let setup = Setup::load(
-            &parse(&["--profile", "ci"]),
-            &store,
-            &repo,
-            Some(&approvals),
-        )
-        .unwrap();
+        let setup = fixture.load_with(&saved, Some(&approvals)).unwrap();
         assert_eq!(setup.options.max_access, AccessLevel::Write);
         assert!(setup.warning.unwrap().contains("only `write` is approved"));
-
-        let mut ui = ScriptedUi::default();
-        status(
-            &store,
-            &repo,
-            Some(&approvals),
-            &parse(&["--profile", "ci"]),
-            &mut ui,
-        )
-        .unwrap();
-        let text = ui.text();
-        assert!(text.contains("Access:    write"), "{text}");
-        assert!(
-            text.contains("Approval:  only `write` is approved on this Mac"),
-            "{text}"
-        );
-        assert!(text.contains("Warning:   profile `ci`"), "{text}");
     }
 
+    /// Файл профилей могли изменить руками, поэтому запуск проверяет настройки сам.
     #[test]
-    fn profile_access_combinations() {
-        for (write, destructive, level) in [
-            (false, false, AccessLevel::Read),
-            (true, false, AccessLevel::Write),
-            // Профиль, написанный вручную, без allow_write: удаление подразумевает запись.
-            (false, true, AccessLevel::Destructive),
-            (true, true, AccessLevel::Destructive),
-        ] {
-            let opts = options(&[], &settings(write, destructive, &[]));
-            assert_eq!(
-                opts.max_access, level,
-                "write={write} destructive={destructive}"
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_toolsets_are_reported() {
-        let err = try_options(&["--toolsets", "repos"], &ProfileSettings::default()).unwrap_err();
-        assert!(err.to_string().contains("unknown toolset `repos`"), "{err}");
-        let err = try_options(&[], &settings(false, false, &["repos"])).unwrap_err();
-        assert!(err.to_string().contains("profile settings"), "{err}");
-    }
-
-    #[test]
-    fn status_shows_destructive_without_write_flag() {
-        let (_dir, repo, store) = fixture(Some(settings(false, true, &[])), true);
-        let text = status_text(&["--profile", "ci", "--allow-destructive"], &repo, &store);
-        assert!(text.contains("Profile:   ci"), "{text}");
-        assert!(text.contains("Token:     stored"), "{text}");
+    fn invalid_settings_are_reported() {
+        let fixture = Fixture::new(true);
+        let err = fixture.error(&settings(false, false, &["repos"]));
         assert!(
-            text.contains("Type:      OAuth token (Authorization: OAuth)"),
-            "{text}"
+            err.starts_with("invalid settings of profile `ci`: unknown toolset `repos`"),
+            "{err}"
         );
-        assert!(
-            text.contains("Org:       Yandex 360 `12345` (X-Org-Id)"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "Access:    destructive (read, write and delete tools; from command-line flags)"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Toolsets:  pages,attachments,comments,grids (default)"),
-            "{text}"
-        );
-        assert!(text.contains("Disabled:  access,extra"), "{text}");
-        assert!(
-            text.contains("Approval:  not used on this platform"),
-            "{text}"
-        );
-        assert!(!text.contains("Warning:"), "{text}");
-        // На Windows `canonicalize` даёт verbatim-путь (`\\?\C:\…`), а в выводе
-        // каталоги показываются без префикса.
-        let tmp = std::env::temp_dir().canonicalize().unwrap();
-        let tmp = tmp.display().to_string();
-        let tmp = tmp.strip_prefix(r"\\?\").unwrap_or(&tmp);
-        assert!(text.contains("Files:     "), "{text}");
-        assert!(text.contains(tmp), "{text}");
-        assert!(!text.contains("serve-test-token"), "{text}");
-        assert!(!text.contains("cannot start"), "{text}");
-        let destructive = ToolRegistry::new(&ServerOptions {
-            max_access: AccessLevel::Destructive,
-            ..ServerOptions::default()
-        })
-        .unwrap();
-        assert!(
-            text.contains(&format!("Tools:     {}", destructive.len())),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn status_reads_profile_settings() {
-        // Профиль только с allow_destructive (записан вручную) — тоже удаление и запись.
-        let (dir, _, store) = fixture(None, false);
-        std::fs::write(
-            dir.path().join("profiles.toml"),
-            "[profiles.ci]\nallow_destructive = true\ntoken_type = \"iam\"\ntoolsets = [\"grids\"]\n",
-        )
-        .unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains(
-                "Access:    destructive (read, write and delete tools; from the profile)"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Type:      Yandex Cloud IAM token (Authorization: Bearer)"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Toolsets:  grids (from the profile)"),
-            "{text}"
-        );
-        assert!(text.contains("Token:     not found"), "{text}");
-        assert!(text.contains("Org:       not set"), "{text}");
-        assert!(text.contains("cannot start"), "{text}");
-
-        let text = status_text(
-            &["--profile", "ci", "--allow-write", "--toolsets", "all"],
-            &repo,
-            &store,
-        );
-        assert!(
-            text.contains(
-                "Access:    write (read and write tools, no delete; from command-line flags)"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Toolsets:  all (from command-line flags)"),
-            "{text}"
-        );
-        assert!(!text.contains("Disabled:"), "{text}");
+        let err = fixture.error(&ProfileSettings {
+            timeout: Some(0),
+            ..settings(false, false, &[])
+        });
+        assert!(err.contains("`timeout` must be greater than 0"), "{err}");
+        let err = fixture.error(&ProfileSettings {
+            log_level: Some("wiki=loud".into()),
+            ..settings(false, false, &[])
+        });
+        assert!(err.contains("`log_level` `wiki=loud`"), "{err}");
+        let err = fixture.error(&ProfileSettings {
+            tools_file: vec!["tools.toml".into()],
+            ..settings(false, false, &[])
+        });
+        assert!(err.contains("must be an absolute path"), "{err}");
+        let missing = fixture.dir.path().canonicalize().unwrap().join("missing");
+        fixture.error(&ProfileSettings {
+            allow_path: vec![missing],
+            ..settings(false, false, &[])
+        });
     }
 
     #[test]
     fn setup_requires_token_and_org() {
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), false);
-        let err = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None)
-            .err()
-            .unwrap();
-        assert!(
-            format!("{err:#}").contains("auth login --profile ci"),
-            "{err:#}"
-        );
+        let err = Fixture::new(false).error(&settings(false, false, &[]));
+        assert!(err.contains("auth login --profile ci"), "{err}");
 
-        let (_dir, repo, store) = fixture(None, true);
-        let err = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None)
-            .err()
-            .unwrap();
-        assert!(format!("{err:#}").contains("--org-id"), "{err:#}");
-        assert!(!format!("{err:#}").contains("serve-test-token"));
-
-        assert!(Setup::load(&parse(&["--timeout", "0"]), &store, &repo, None).is_err());
-        // Несуществующий каталог профиля — ошибка запуска, а не тихий пропуск.
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let missing = repo.path().with_file_name("missing-dir");
-        repo.upsert(
-            "ci",
-            ProfileSettings {
-                allow_path: vec![missing],
-                ..settings(false, false, &[])
-            },
-        )
-        .unwrap();
-        let err = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None)
-            .err()
-            .unwrap();
-        assert!(format!("{err:#}").contains("not accessible"), "{err:#}");
-        assert!(Setup::load(&parse(&["--profile", "a b"]), &store, &repo, None).is_err());
-    }
-
-    #[test]
-    fn token_type_selects_the_auth_scheme() {
-        let iam = ProfileSettings {
-            token_type: TokenType::Iam,
-            ..settings(false, false, &[])
-        };
-        let (_dir, repo, store) = fixture(Some(iam), true);
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        let credentials = setup.config.credentials.as_ref().unwrap();
-        assert_eq!(
-            credentials,
-            &Credentials::iam(ApiToken::new("serve-test-token"))
-        );
-
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        assert_eq!(
-            setup.config.credentials.as_ref().unwrap(),
-            &Credentials::oauth(ApiToken::new("serve-test-token"))
-        );
-        assert_eq!(setup.config.org, Some(OrgId::Yandex360("12345".into())));
+        let err = Fixture::new(true).error(&ProfileSettings::default());
+        assert!(err.contains("--org-id"), "{err}");
+        assert!(!err.contains("serve-test-token"));
     }
 
     const TOOLS_TOML: &str = r#"
@@ -1279,90 +791,53 @@ operation = "create_comment"
 args = { idx = 42 }
 "#;
 
-    #[test]
-    fn dynamic_toolsets_from_flag() {
-        assert!(!options(&[], &ProfileSettings::default()).dynamic_toolsets);
-        let opts = options(
-            &["--dynamic-toolsets", "--toolsets", "grids"],
-            &ProfileSettings::default(),
-        );
-        assert!(opts.dynamic_toolsets);
-        assert_eq!(opts.toolsets, Some(vec!["grids".to_owned()]));
-
-        // HTTP без сессий: включённые наборы негде хранить.
-        let err = try_parse(&["--http", "--dynamic-toolsets"]).unwrap_err();
-        assert_eq!(
-            err.kind(),
-            clap::error::ErrorKind::ArgumentConflict,
-            "{err}"
-        );
-
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(text.contains("Dynamic:   off"), "{text}");
-        let text = status_text(&["--profile", "ci", "--dynamic-toolsets"], &repo, &store);
-        assert!(
-            text.contains("Dynamic:   on (from command-line flags)"),
-            "{text}"
-        );
-        assert!(text.contains("Toolsets:  none"), "{text}");
-        assert!(
-            text.contains("(the agent enables them with enable_toolset)"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn status_counts_custom_tools() {
-        let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains("Custom:    0 defined, 0 registered (user file: "),
-            "{text}"
-        );
-        assert!(text.contains("tools.toml, not found)"), "{text}");
-
-        std::fs::write(dir.path().join("tools.toml"), TOOLS_TOML).unwrap();
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        // Инструмент записи определён, но без права записи в профиле не зарегистрирован.
-        assert!(
-            text.contains("Custom:    2 defined, 1 registered"),
-            "{text}"
-        );
-        repo.upsert("ci", settings(true, false, &[])).unwrap();
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains("Custom:    2 defined, 2 registered"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn http_reads_only_explicit_tools_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("team.toml");
-        std::fs::write(&file, TOOLS_TOML).unwrap();
-        let setup = HttpSetup::load(&parse(&["--http"])).unwrap();
-        assert!(setup.options.custom_tools.is_empty());
-        assert!(!setup.options.dynamic_toolsets);
-        let file_arg = file.to_str().unwrap();
-        let setup = HttpSetup::load(&parse(&["--http", "--tools-file", file_arg])).unwrap();
-        let names: Vec<&str> = setup
-            .options
+    fn custom_names(options: &ServerOptions) -> Vec<&str> {
+        options
             .custom_tools
             .iter()
-            .map(|t| t.name.as_str())
-            .collect();
-        assert_eq!(names, ["team_pages", "comment_on_home"]);
+            .map(|tool| tool.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn profile_adds_tools_files_to_the_user_file() {
+        let fixture = Fixture::new(true);
+        let team = fixture.write("team.toml", TOOLS_TOML);
+        let saved = ProfileSettings {
+            tools_file: vec![team.clone()],
+            ..settings(false, false, &[])
+        };
+        let setup = fixture.load(&saved).unwrap();
+        assert_eq!(
+            custom_names(&setup.options),
+            ["team_pages", "comment_on_home"]
+        );
+        // Имена проверяются вместе с `tools.toml`.
+        fixture.write(tools::TOOLS_FILE, TOOLS_TOML);
+        let err = fixture.error(&saved);
+        assert!(err.contains("defined more than once"), "{err}");
+        std::fs::remove_file(team).unwrap();
+        let err = fixture.error(&saved);
+        assert!(err.contains("cannot read"), "{err}");
+    }
+
+    #[test]
+    fn http_reads_only_its_tools_files() {
+        let fixture = Fixture::new(false);
+        let http_with = |file: &Path| http(&format!("tools_file = [{file:?}]"));
+        let team = fixture.write("team.toml", TOOLS_TOML);
+        let setup = http_with(&team).unwrap();
+        assert_eq!(
+            custom_names(&setup.options),
+            ["team_pages", "comment_on_home"]
+        );
         let (server, _) = setup.server().unwrap();
         assert!(server.registry().get("team_pages").is_some());
         assert!(server.registry().get("comment_on_home").is_none());
 
-        let bad = dir.path().join("bad.toml");
-        std::fs::write(&bad, "[[tools]]\nname = \"x\"\n").unwrap();
-        let args = parse(&["--http", "--tools-file", bad.to_str().unwrap()]);
-        let err = HttpSetup::load(&args).err().unwrap();
-        assert!(err.to_string().contains("bad.toml"), "{err}");
+        let bad = fixture.write("bad.toml", "[[tools]]\nname = \"x\"\n");
+        let err = http_with(&bad).err().unwrap().to_string();
+        assert!(err.contains("bad.toml"), "{err}");
     }
 
     /// Свой инструмент из `tools.toml` рядом с профилями появляется у агента и вызывает
@@ -1380,10 +855,10 @@ args = { idx = 42 }
             .mount(&api)
             .await;
 
-        let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        std::fs::write(dir.path().join("tools.toml"), TOOLS_TOML).unwrap();
-        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        setup.config.base_url = api.uri().parse().unwrap();
+        let fixture = Fixture::new(true);
+        fixture.write(tools::TOOLS_FILE, TOOLS_TOML);
+        let mut setup = fixture.load(&settings(false, false, &[])).unwrap();
+        setup.client.base_url = api.uri().parse().unwrap();
         // В тестах текущий бинарник — тестовый, подкоманды `jq-worker` у него нет.
         setup.options.jq = wiki_mcp_core::JqRunner::in_process();
         let server = setup.server().unwrap();
@@ -1424,9 +899,10 @@ args = { idx = 42 }
             .mount(&api)
             .await;
 
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        setup.config.base_url = api.uri().parse().unwrap();
+        let mut setup = Fixture::new(true)
+            .load(&settings(false, false, &[]))
+            .unwrap();
+        setup.client.base_url = api.uri().parse().unwrap();
         let server = setup.server().unwrap();
 
         let (server_io, client_io) = tokio::io::duplex(256 * 1024);
@@ -1464,54 +940,59 @@ args = { idx = 42 }
         handle.await.unwrap();
     }
 
-    /// Профиль с IAM-токенами из источника: токена в хранилище нет, `serve --status`
-    /// описывает источник, у клиента API — источник токенов вместо токена.
+    #[test]
+    fn token_type_selects_the_auth_scheme() {
+        let fixture = Fixture::new(true);
+        let oauth = settings(false, false, &[]);
+        let iam = ProfileSettings {
+            token_type: TokenType::Iam,
+            ..oauth.clone()
+        };
+        let token = || ApiToken::new("serve-test-token");
+        for (settings, expected) in [
+            (&oauth, Credentials::oauth(token())),
+            (&iam, Credentials::iam(token())),
+        ] {
+            let client = fixture.load(settings).unwrap().client;
+            assert_eq!(client.credentials, Some(expected));
+            assert_eq!(client.org, Some(OrgId::Yandex360("12345".into())));
+            assert!(client.iam.is_none());
+        }
+    }
+
+    fn iam_settings(source: IamSourceKind) -> ProfileSettings {
+        let mut settings = ProfileSettings {
+            org: Some(Organization::new(OrgKind::Cloud, "cloud-org").unwrap()),
+            ..ProfileSettings::default()
+        };
+        settings.use_iam_source(source);
+        settings
+    }
+
+    /// Токена в хранилище нет и он не нужен: у клиента API — источник токенов.
     #[test]
     fn iam_source_profiles_need_no_stored_token() {
-        use crate::login::key_testing::{KEY_ID, SA_ID, key_file};
-        use crate::profiles::IamSourceKind;
-        use wiki_api::service_account::ServiceAccountKey;
+        let fixture = Fixture::new(false);
+        let yc = iam_settings(IamSourceKind::Yc);
+        let setup = fixture.load(&yc).unwrap();
+        assert!(setup.client.credentials.is_none());
+        assert!(setup.client.iam.is_some());
+        assert_eq!(setup.client.org, Some(OrgId::Cloud("cloud-org".into())));
+        let err = fixture.error(&ProfileSettings {
+            org: Some(Organization::new(OrgKind::Yandex360, "1").unwrap()),
+            ..yc
+        });
+        assert!(err.contains("only with a Yandex Cloud"), "{err}");
 
-        let cloud = wiki_api::Organization::new(OrgKind::Cloud, "cloud-org").unwrap();
-        let mut yc = ProfileSettings {
-            yc_profile: Some("work".into()),
-            org: Some(cloud.clone()),
-            ..Default::default()
-        };
-        yc.use_iam_source(IamSourceKind::Yc);
-        let (_dir, repo, store) = fixture(Some(yc), false);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains("IAM tokens from `yc iam create-token --profile work`"),
-            "{text}"
-        );
-        assert!(!text.contains("cannot start"), "{text}");
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        assert!(setup.config.credentials.is_none());
-        assert!(setup.config.iam.is_some());
-        assert_eq!(setup.config.org, Some(OrgId::Cloud("cloud-org".into())));
-
-        let mut sa = ProfileSettings {
-            org: Some(cloud),
-            ..Default::default()
-        };
-        sa.use_iam_source(IamSourceKind::ServiceAccountKey);
-        let (_dir, repo, store) = fixture(Some(sa), false);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(text.contains("--service-account-key <FILE>"), "{text}");
-        assert!(text.contains("cannot start"), "{text}");
-        assert!(Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).is_err());
-
-        let key = ServiceAccountKey::from_json(key_file().0.as_bytes()).unwrap();
-        store.set_service_account_key("ci", &key).unwrap();
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains(&format!("service account key `{KEY_ID}` of `{SA_ID}`")),
-            "{text}"
-        );
-        assert!(!text.contains("cannot start"), "{text}");
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        assert!(setup.config.iam.is_some());
+        let sa = iam_settings(IamSourceKind::ServiceAccountKey);
+        let err = fixture.error(&sa);
+        assert!(err.contains("--service-account-key <FILE>"), "{err}");
+        let (content, _) = crate::login::key_testing::key_file();
+        let key = ServiceAccountKey::from_json(content.as_bytes()).unwrap();
+        fixture.store.set_service_account_key("ci", &key).unwrap();
+        let setup = fixture.load(&sa).unwrap();
+        assert!(setup.client.credentials.is_none());
+        assert!(setup.client.iam.is_some());
     }
 
     /// Сервер из профиля с `yc`: вызов инструмента получает IAM-токен из подменного `yc`
@@ -1520,7 +1001,6 @@ args = { idx = 42 }
     #[tokio::test]
     async fn serves_with_iam_tokens_from_yc() {
         use crate::login::testing::FakeYc;
-        use crate::profiles::IamSourceKind;
 
         let yc = FakeYc::new();
         let api = MockServer::start().await;
@@ -1532,15 +1012,12 @@ args = { idx = 42 }
             .expect(2)
             .mount(&api)
             .await;
-        let mut settings = ProfileSettings {
+        let settings = ProfileSettings {
             yc_path: Some(yc.path()),
-            org: Some(wiki_api::Organization::new(OrgKind::Cloud, "cloud-org").unwrap()),
-            ..Default::default()
+            ..iam_settings(IamSourceKind::Yc)
         };
-        settings.use_iam_source(IamSourceKind::Yc);
-        let (_dir, repo, store) = fixture(Some(settings), false);
-        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        setup.config.base_url = api.uri().parse().unwrap();
+        let mut setup = Fixture::new(false).load(&settings).unwrap();
+        setup.client.base_url = api.uri().parse().unwrap();
         let server = setup.server().unwrap();
 
         let (server_io, client_io) = tokio::io::duplex(256 * 1024);

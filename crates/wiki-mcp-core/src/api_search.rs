@@ -1,7 +1,7 @@
 //! Инструмент `api_search`: поиск по всем операциям Wiki API.
 //!
-//! Ищет и по незарегистрированным операциям (выше `max_access` или вне `--toolsets`), чтобы
-//! агент мог узнать, что операция существует и какой флаг её включает, а не изобретал обходные
+//! Ищет и по незарегистрированным операциям (выше `max_access` или вне включённых наборов),
+//! чтобы агент мог узнать, что операция существует и что её включает, а не изобретал обходные
 //! пути. Работает локально по таблице операций, в API не обращается.
 //!
 //! Оценка простая и предсказуемая: запрос делится на слова (всё, что не буква и не цифра, —
@@ -37,7 +37,7 @@ use crate::composite::Composite;
 use crate::dynamic_toolsets::ENABLE_TOOLSET_TOOL;
 use crate::error::ToolError;
 use crate::registry::{
-    ToolRegistry, access_hint, access_name, access_requirement, uses_local_files,
+    ToolRegistry, access_hint, access_name, settings_change, settings_place, uses_local_files,
 };
 use crate::toolsets::available_toolsets;
 
@@ -166,8 +166,8 @@ pub fn api_search_tool() -> Tool {
         for a background operation), are listed separately in `composite_tools`.\n\n\
         If the tool is registered, call it directly. If only its toolset is disabled, enable it \
         with `enable_toolset` when the server offers that tool, or call the same method and path \
-        with `api_request`, or ask the user to add the toolset. If it needs a higher access \
-        level, ask the user to allow it as `note` says. Registered operation \
+        with `api_request`, or ask the user to enable the toolset. If it needs a higher access \
+        level, ask the user to allow it as `enable_with` and `note` say. Registered operation \
         tools and `api_request` accept an optional `jq` filter to shrink the response.\n\n\
         Access: read-only (does not call the API).";
     let mut tool = Tool::new(API_SEARCH_TOOL, description, Arc::new(schema));
@@ -587,8 +587,9 @@ impl Availability {
     }
 }
 
-/// `registered`, а для незарегистрированных — что их включает (`enable_with`: уровень доступа
-/// профиля, флаг `--toolsets`) и что делать (`note`).
+/// `registered`, а для незарегистрированных — что их включает (`enable_with`) и что делать
+/// (`note`). Настройки локального сервера — в профиле (`wiki-mcp ui`), HTTP-сервера — в
+/// его файле ([`settings_place`]).
 fn insert_availability(entry: &mut Map<String, Value>, op: Availability, registry: &ToolRegistry) {
     let registered = registry.get(op.name).is_some();
     entry.insert("registered".into(), json!(registered));
@@ -605,19 +606,17 @@ fn insert_availability(entry: &mut Map<String, Value>, op: Availability, registr
     if registry.local_files() && op.remote_only {
         entry.insert(
             "note".into(),
-            json!("Only on a remote server (`wiki-mcp serve --http`). This server runs on your machine: attach a local file with `upload_attachment`."),
+            json!("Only on a remote server (HTTP mode). This server runs on your machine: attach a local file with `upload_attachment`."),
         );
         return;
     }
-    // Что нужно, чтобы инструмент появился: уровень доступа профиля и (без динамических
-    // наборов) флаг `--toolsets`.
     let mut needs = Vec::new();
     let access_ok = registry.max_access().allows(op.access);
     if !access_ok {
-        needs.push(access_requirement(op.access, registry.local_files()));
+        needs.push(format!("`{}` access", access_name(op.access)));
     }
     if registry.is_dynamic() {
-        // Набор агент включает сам; флаг нужен только для уровня доступа.
+        // Набор агент включает сам; пользователь нужен только для уровня доступа.
         if access_ok {
             entry.insert(
                 "enable_with".into(),
@@ -641,18 +640,24 @@ fn insert_availability(entry: &mut Map<String, Value>, op: Availability, registr
             return;
         }
     } else if !registry.toolset_enabled(op.toolset) {
-        needs.push(format!("--toolsets {}", op.toolset));
+        needs.push(format!("toolset `{}`", op.toolset));
     }
-    entry.insert("enable_with".into(), json!(needs.join(" and ")));
+    let local = registry.local_files();
+    entry.insert(
+        "enable_with".into(),
+        json!(format!("{} {}", needs.join(" and "), settings_place(local))),
+    );
     let note = if access_ok {
-        "Its toolset is not enabled: call the same method and path with `api_request`, or ask \
-         the user to add the toolset to --toolsets."
-            .to_owned()
+        format!(
+            "Its toolset is not enabled: call the same method and path with `api_request`, or \
+             ask the user to enable the toolset {}.",
+            settings_change(local)
+        )
     } else {
         format!(
-            "Needs a higher access level than this server allows: ask the user to {} if the \
-             change is intended.",
-            access_hint(op.access, registry.local_files())
+            "Needs a higher access level than this server allows: if the change is intended, \
+             ask the user to {}.",
+            access_hint(op.access, local)
         )
     };
     entry.insert("note".into(), json!(note));
@@ -948,7 +953,7 @@ mod tests {
             ["upload_attachment", "create_upload_url"]
         );
         // Адрес загрузки на сервере на машине агента не зарегистрирован и не включается
-        // флагом: подсказка ведёт к `upload_attachment`.
+        // настройками: подсказка ведёт к `upload_attachment`.
         let url = &result["composite_tools"][1];
         assert_eq!(url["registered"], false);
         assert!(url.get("enable_with").is_none(), "{url}");
@@ -983,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn results_show_registration_and_flags() {
+    fn results_show_registration_and_what_enables_it() {
         let read = registry(AccessLevel::Read, None);
         let result = run(json!({"query": "comment", "limit": 10}), &read).unwrap();
         let create = entry(&result, "create_comment");
@@ -1011,19 +1016,22 @@ mod tests {
         assert_eq!(list["registered"], true);
         assert!(list.get("enable_with").is_none());
 
-        // Набор доступа выключен по умолчанию и выше уровня: оба флага.
+        // Набор доступа выключен по умолчанию и выше уровня: нужно и то и другое.
         let result = run(json!({"query": "доступ"}), &read).unwrap();
         let access = entry(&result, "create_page_access");
         assert_eq!(access["registered"], false);
         assert_eq!(
             access["enable_with"],
-            "`destructive` access for the server's profile (`wiki-mcp ui`) and --toolsets access"
+            "`destructive` access and toolset `access` for the server's profile (`wiki-mcp ui`)"
         );
 
         // Набор выключен, уровень хватает: подсказка про `api_request`.
         let result = run(json!({"query": "пространства"}), &read).unwrap();
         let spaces = entry(&result, "list_spaces");
-        assert_eq!(spaces["enable_with"], "--toolsets extra");
+        assert_eq!(
+            spaces["enable_with"],
+            "toolset `extra` for the server's profile (`wiki-mcp ui`)"
+        );
         assert!(spaces["note"].as_str().unwrap().contains("api_request"));
 
         let result = run(
@@ -1033,7 +1041,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             result["enable_with"],
-            "`destructive` access for the server's profile (`wiki-mcp ui`) and --toolsets grids"
+            "`destructive` access and toolset `grids` for the server's profile (`wiki-mcp ui`)"
         );
     }
 
@@ -1083,12 +1091,30 @@ mod tests {
         let note = result["note"].as_str().unwrap();
         assert!(!note.contains("api_request"), "{note}");
 
-        // Выше уровня доступа — только флаг сервера, без `--toolsets`.
+        // Выше уровня доступа — только уровень: набор агент включит сам.
         let result = run(json!({"tool_name": "delete_page"}), &dynamic).unwrap();
         assert_eq!(
             result["enable_with"],
             "`destructive` access for the server's profile (`wiki-mcp ui`)"
         );
+    }
+
+    #[test]
+    fn remote_server_names_its_config_file() {
+        let remote = ToolRegistry::new(&ServerOptions {
+            toolsets: Some(vec!["pages".into()]),
+            local_machine: false,
+            ..ServerOptions::default()
+        })
+        .unwrap();
+        let result = run(json!({"tool_name": "delete_grid"}), &remote).unwrap();
+        assert_eq!(
+            result["enable_with"],
+            "`destructive` access and toolset `grids` in the HTTP config file of the server"
+        );
+        let note = result["note"].as_str().unwrap();
+        assert!(note.contains("restart the server"), "{note}");
+        assert!(!note.contains("wiki-mcp ui"), "{note}");
     }
 
     #[test]

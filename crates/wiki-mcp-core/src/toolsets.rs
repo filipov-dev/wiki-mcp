@@ -1,4 +1,4 @@
-//! Наборы инструментов (`--toolsets`).
+//! Наборы инструментов.
 //!
 //! Набор — тег спецификации с коротким английским slug из `wiki_api::spec::toolsets()`.
 //! Набор выбирается точным совпадением slug; `all` включает все наборы. Неизвестный набор —
@@ -12,7 +12,7 @@
 
 use wiki_api::spec::{self, find_toolset, operations, toolsets};
 
-/// Значение `--toolsets`, которое включает все наборы.
+/// Имя, которое включает все наборы.
 pub const ALL_TOOLSETS: &str = "all";
 
 /// Набор инструментов: slug, описание и число операций в спецификации.
@@ -21,11 +21,11 @@ pub struct Toolset {
     pub slug: &'static str,
     pub description: &'static str,
     pub operations: usize,
-    /// Включён без `--toolsets` и без настройки профиля.
+    /// Включён, если в настройках не выбран ни один набор.
     pub default: bool,
 }
 
-/// Наборы, включённые без `--toolsets` и без настройки профиля, в порядке спецификации.
+/// Наборы, включённые, если в настройках не выбран ни один, в порядке спецификации.
 pub fn default_toolsets() -> Vec<&'static str> {
     spec::default_toolsets()
         .map(|toolset| toolset.slug)

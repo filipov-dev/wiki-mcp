@@ -40,8 +40,7 @@ class WikiMcp < Formula
 
       The Wiki OAuth token is read with hidden input and stored only in the
       system keychain (Secret Service on Linux). Tools that write or delete data
-      are off by default; see `wiki-mcp connect --help` for the flags that
-      enable them.
+      are off by default; enable them in `wiki-mcp ui`.
     EOS
   end
 

@@ -429,7 +429,7 @@ tasks:
           # локального bare-репозитория после update-installer.sh.
           - bash scripts/ci/install-fixture.sh target/musl-smoke/wiki-mcp linux-x86_64 target/install-fixture
       # Сначала образ без изменений (musl-smoke.sh ничего не ставит), затем
-      # HTTP-режим: serve --http на loopback, проверки Host, Origin, 401, 400 и
+      # HTTP-режим: serve --http-config на loopback, проверки Host, Origin, 401, 400 и
       # MCP initialize с фиктивным токеном (http-serve-smoke.sh ставит curl, в
       # Debian slim ещё и ca-certificates).
       - name: alpine

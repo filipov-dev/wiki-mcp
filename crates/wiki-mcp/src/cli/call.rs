@@ -1,11 +1,10 @@
 //! `wiki-mcp call` — вызов инструментов сервера из консоли.
 //!
-//! Сервер собирается так же, как в `serve` через stdio (права профиля, одобрение на macOS,
-//! флаги только сужают), и вызывается MCP-клиентом в этом же процессе ([`mcp_kit::call`]):
-//! проверка аргументов, уровни доступа и вырезание секретов те же, что у агента. По
-//! умолчанию доступны все наборы инструментов, без наборов по запросу.
+//! Сервер собирается так же, как в `serve` через stdio (настройки профиля, одобрение на
+//! macOS), и вызывается MCP-клиентом в этом же процессе ([`mcp_kit::call`]): проверка
+//! аргументов, уровни доступа и вырезание секретов те же, что у агента. Если в профиле
+//! включены наборы по запросу, доступны все наборы.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::anyhow;
@@ -14,11 +13,9 @@ use mcp_kit::approval;
 use mcp_kit::call::{self, CallArgs, Session, TerminalIo};
 use wiki_api::auth::KeyringStore;
 
-use crate::cli::serve::{
-    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_SECS, ServeArgs, Setup, init_logging,
-};
+use crate::cli::serve::{Setup, init_logging};
 use crate::clients::EXE_STEM;
-use crate::profiles::ProfileRepo;
+use crate::profiles::{DEFAULT_PROFILE, ProfileRepo};
 
 const CALL_HELP: &str = "\
 Without TOOL, lists the tools the profile can use, with their access level. With TOOL and \
@@ -32,69 +29,33 @@ and objects; a comma-separated list for an array of strings), `name:=JSON` is al
   wiki-mcp call get_page slug=users/name/page fields=content
   wiki-mcp call api_request method=GET path=/v1/users/me jq='.username'
 
-Access: the same as `serve` without flags: the access of the profile (approved on this Mac on \
-macOS); --allow-write, --allow-destructive and --allow-path only narrow it. Destructive tools \
-ask for confirmation unless --yes is given. Every toolset is enabled unless --toolsets is given.";
+Options (--profile, --args, --schema, --yes, --raw) go before the first tool argument: \
+everything after it is passed to the tool.
+
+The settings are those of the profile, as in `serve`; they are changed only with `wiki-mcp \
+ui`. On macOS, the access must be approved there. If the profile loads toolsets on demand, every \
+toolset is available here. Destructive tools ask for confirmation unless --yes is given.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = CALL_HELP)]
 pub struct CallCommand {
-    /// Profile with the token and organization [default: default].
-    #[arg(long)]
-    pub profile: Option<String>,
-    /// Limit the access to write (the profile must allow it).
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Limit the access to destructive (the profile must allow it).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Limit the extra directories of the profile to this one. Repeatable.
-    #[arg(long, value_name = "DIR")]
-    pub allow_path: Vec<PathBuf>,
-    /// Comma-separated toolsets to enable [default: all].
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Additional custom tools file. Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
-    /// Timeout of one API request, in seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
-    pub timeout: u64,
-    /// Maximum size of an API response; larger responses are an error.
-    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
-    pub max_response_bytes: usize,
+    /// Profile with the account and the settings of the server.
+    #[arg(long, default_value = DEFAULT_PROFILE)]
+    pub profile: String,
     #[command(flatten)]
     pub call: CallArgs,
 }
 
-impl CallCommand {
-    /// Аргументы `serve`, с которыми собирается сервер.
-    pub fn serve_args(&self) -> ServeArgs {
-        ServeArgs {
-            allow_write: self.allow_write,
-            allow_destructive: self.allow_destructive,
-            toolsets: if self.toolsets.is_empty() {
-                vec![wiki_mcp_core::ALL_TOOLSETS.to_owned()]
-            } else {
-                self.toolsets.clone()
-            },
-            tools_file: self.tools_file.clone(),
-            allow_path: self.allow_path.clone(),
-            timeout: self.timeout,
-            max_response_bytes: self.max_response_bytes,
-            ..ServeArgs::for_profile(self.profile.clone())
-        }
-    }
-}
-
 pub async fn run(args: CallCommand) -> anyhow::Result<ExitCode> {
-    init_logging(None)?;
     let repo = ProfileRepo::open_default()?;
+    let settings = repo.get_or_default(&args.profile)?.for_console();
+    init_logging(settings.log_level.as_deref())?;
     let approvals = approval::platform_store(EXE_STEM);
     let setup = Setup::load(
-        &args.serve_args(),
-        &KeyringStore,
+        &args.profile,
+        &settings,
         &repo,
+        &KeyringStore,
         approvals.as_deref(),
     )?;
     if let Some(warning) = &setup.warning {
@@ -106,12 +67,10 @@ pub async fn run(args: CallCommand) -> anyhow::Result<ExitCode> {
 
 /// Собирает сервер из `setup` и выполняет `call`. Отдельно от [`run`] для тестов.
 pub async fn call_with(
-    mut setup: Setup,
+    setup: Setup,
     args: &CallArgs,
     io: &mut dyn call::CallIo,
 ) -> anyhow::Result<call::CallOutcome> {
-    // Наборы по запросу в консоли не нужны: доступны все включённые наборы сразу.
-    setup.options.dynamic_toolsets = false;
     let session = Session::start(setup.server()?)
         .await
         .map_err(|err| anyhow!(err))?;
@@ -177,8 +136,9 @@ mod tests {
         repo.upsert("ci", settings).unwrap();
         let store = MemoryStore::new();
         store.set("ci", &ApiToken::new("call-test-token")).unwrap();
-        let mut setup = Setup::load(&args.serve_args(), &store, &repo, None).unwrap();
-        setup.config.base_url = api.uri().parse().unwrap();
+        let settings = repo.get_or_default(&args.profile).unwrap().for_console();
+        let mut setup = Setup::load(&args.profile, &settings, &repo, &store, None).unwrap();
+        setup.client.base_url = api.uri().parse().unwrap();
         // В тестах текущий бинарник — тестовый, подкоманды `jq-worker` у него нет.
         setup.options.jq = wiki_mcp_core::JqRunner::in_process();
         (dir, setup)
@@ -189,31 +149,29 @@ mod tests {
             allow_write: write,
             allow_destructive: destructive,
             org: Some(Organization::new(OrgKind::Yandex360, "12345").unwrap()),
+            // Наборы по запросу в профиле не мешают консоли.
+            dynamic_toolsets: true,
             ..ProfileSettings::default()
         }
     }
 
     #[test]
-    fn parses_flags_and_tool_arguments() {
+    fn options_go_before_tool_arguments() {
+        assert_eq!(parse(&[]).profile, "default");
         let args = parse(&[
             "--profile",
             "ci",
-            "--allow-write",
             "get_page",
             "slug=team/page",
             "fields=content",
         ]);
+        assert_eq!(args.profile, "ci");
         assert_eq!(args.call.tool.as_deref(), Some("get_page"));
         assert_eq!(args.call.params, ["slug=team/page", "fields=content"]);
-        let serve = args.serve_args();
-        assert_eq!(serve.toolsets, ["all"]);
-        assert!(serve.allow_write && !serve.dynamic_toolsets && !serve.http);
-        assert_eq!(serve.profile(), "ci");
-        assert_eq!(
-            parse(&["--toolsets", "grids"]).serve_args().toolsets,
-            ["grids"]
-        );
-        assert_eq!(parse(&[]).serve_args().profile(), "default");
+        assert!(parse(&["get_page", "--schema"]).call.schema);
+        let args = parse(&["get_page", "slug=team/page", "--schema"]);
+        assert!(!args.call.schema);
+        assert_eq!(args.call.params, ["slug=team/page", "--schema"]);
     }
 
     #[tokio::test]
@@ -259,19 +217,5 @@ mod tests {
         assert!(err.to_string().contains("delete_page"), "{err}");
         assert_eq!(io.asked.len(), 1);
         assert!(api.received_requests().await.unwrap().is_empty());
-    }
-
-    #[test]
-    fn flags_beyond_the_profile_are_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        repo.upsert("ci", settings(false, false)).unwrap();
-        let store = MemoryStore::new();
-        store.set("ci", &ApiToken::new("call-test-token")).unwrap();
-        let args = parse(&["--profile", "ci", "--allow-write"]);
-        let err = Setup::load(&args.serve_args(), &store, &repo, None)
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("allows only `read`"), "{err}");
     }
 }

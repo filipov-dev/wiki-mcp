@@ -4,22 +4,21 @@
 #   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-smoke.ps1 <binary>
 #
 #   - бинарник запускается: --version, --help, auth --help, serve --help;
-#   - профиль без токена: auth status показывает «Token: not found», serve
-#     --status — что сервер не запустится, serve завершается понятной ошибкой
-#     без паники и без вывода в stdout;
-#   - serve --http на loopback: /health, 401 без токена, 400 без организации,
+#   - профиль без токена: auth status показывает «Token: not found» и что сервер
+#     не запустится, serve завершается понятной ошибкой без паники и без вывода
+#     в stdout;
+#   - serve --http-config на loopback: /health, 401 без токена, 400 без организации,
 #     MCP initialize и tools/list с фиктивным OAuth-токеном (хранилище токенов
 #     не нужно);
 #   - токен в Windows Credential Manager: auth login --token-stdin --skip-check
 #     сохраняет тестовое значение, запись видна через CredReadW в том виде,
 #     который пишет keyring (generic credential "<профиль>.dev.filipov.wiki-mcp",
-#     пароль в UTF-16); повторный login заменяет значение; auth status и serve
-#     --status видят токен и организацию и не печатают значение; serve отвечает
-#     на MCP initialize и tools/list через stdio (с профилем только для чтения
-#     без пишущих инструментов; serve --status --allow-write сверх прав профиля
-#     завершается ошибкой; после правки allow_destructive в profiles.toml с
-#     --allow-destructive — с ними); auth logout --forget удаляет запись и
-#     профиль.
+#     пароль в UTF-16); повторный login заменяет значение; auth status видит
+#     токен и организацию и не печатает значение; serve отвечает на MCP
+#     initialize и tools/list через stdio (с профилем только для чтения без
+#     пишущих инструментов; с удалённым флагом — только подсказка; с правом
+#     удаления в profiles.toml — с ними, одобрения на Windows нет; с правом
+#     записи — без удаляющих); auth logout --forget удаляет запись и профиль.
 #
 # Если у сеанса входа раннера нет хранилища учётных данных (служба или задача
 # планировщика без сохранённого пароля: CredWrite возвращает
@@ -189,7 +188,7 @@ function Invoke-Bin([string[]]$Arguments, [string]$Stdin = $null) {
 # MCP-сессия через stdio: initialize, initialized, tools/list. Пауза перед
 # закрытием stdin даёт серверу ответить: на EOF он завершается. stdout и
 # stderr читаются асинхронно: ответ tools/list больше буфера канала.
-# $Extra — дополнительные флаги serve.
+# $Extra — дополнительные аргументы serve.
 function Invoke-McpSession([string[]]$Extra = @()) {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $Binary
@@ -230,7 +229,7 @@ function Invoke-McpSession([string[]]$Extra = @()) {
 
 Add-Type -AssemblyName System.Net.Http
 
-# JSON-RPC запрос к serve --http. $Auth — значение Authorization («OAuth <токен>»),
+# JSON-RPC запрос к HTTP-серверу. $Auth — значение Authorization («OAuth <токен>»),
 # $OrgHeader — значение X-Org-Id; пустые — без заголовка.
 function Send-McpHttp([System.Net.Http.HttpClient]$Client, [string]$Url, [string]$Body, [string]$Auth, [string]$OrgHeader) {
   $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $Url)
@@ -246,7 +245,7 @@ function Send-McpHttp([System.Net.Http.HttpClient]$Client, [string]$Url, [string
   }
 }
 
-# serve --http на свободном порту loopback. Токен и организация — фиктивные:
+# serve --http-config на свободном порту loopback. Токен и организация — фиктивные:
 # initialize и tools/list к Wiki API не обращаются.
 function Invoke-HttpSmoke {
   $listener = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
@@ -254,10 +253,12 @@ function Invoke-HttpSmoke {
   $port = $listener.LocalEndpoint.Port
   $listener.Stop()
   $base = "http://127.0.0.1:$port"
+  $config = Join-Path $Work 'http.toml'
+  [IO.File]::WriteAllText($config, "listen = `"127.0.0.1:$port`"`n", (New-Object System.Text.UTF8Encoding $false))
 
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $Binary
-  $psi.Arguments = "serve --http --listen 127.0.0.1:$port"
+  $psi.Arguments = "serve --http-config `"$config`""
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
   $psi.RedirectStandardOutput = $true
@@ -280,37 +281,37 @@ function Invoke-HttpSmoke {
       }
       Start-Sleep -Milliseconds 500
     }
-    if (-not $ready) { throw "serve --http did not answer $base/health" }
+    if (-not $ready) { throw "the HTTP server did not answer $base/health" }
 
     $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"windows-smoke","version":"0"}}}'
     $r = Send-McpHttp $client "$base/mcp" $init '' $OrgId
-    if ($r.Status -ne 401) { throw "serve --http without a token: HTTP $($r.Status), 401 expected" }
+    if ($r.Status -ne 401) { throw "the HTTP server without a token: HTTP $($r.Status), 401 expected" }
 
     $r = Send-McpHttp $client "$base/mcp" $init "OAuth $Token" ''
     if ($r.Status -ne 400 -or $r.Body -notmatch 'missing_organization') {
-      throw "serve --http without an organization: HTTP $($r.Status), 400 missing_organization expected: $($r.Body)"
+      throw "the HTTP server without an organization: HTTP $($r.Status), 400 missing_organization expected: $($r.Body)"
     }
 
     $r = Send-McpHttp $client "$base/mcp" $init "OAuth $Token" $OrgId
-    if ($r.Status -ne 200 -or $r.Body -notmatch '"serverInfo"') { throw "serve --http initialize: HTTP $($r.Status): $($r.Body)" }
-    if ($r.Body.Contains($Token)) { throw 'serve --http returned the token value' }
+    if ($r.Status -ne 200 -or $r.Body -notmatch '"serverInfo"') { throw "the HTTP server initialize: HTTP $($r.Status): $($r.Body)" }
+    if ($r.Body.Contains($Token)) { throw 'the HTTP server returned the token value' }
 
     $r = Send-McpHttp $client "$base/mcp" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "OAuth $Token" $OrgId
-    if ($r.Status -ne 200 -or $r.Body -notmatch '"get_page"') { throw "serve --http tools/list: HTTP $($r.Status): $($r.Body)" }
-    if ($r.Body.Contains($Token)) { throw 'serve --http returned the token value' }
+    if ($r.Status -ne 200 -or $r.Body -notmatch '"get_page"') { throw "the HTTP server tools/list: HTTP $($r.Status): $($r.Body)" }
+    if ($r.Body.Contains($Token)) { throw 'the HTTP server returned the token value' }
     # В HTTP-режиме у сервера нет доступа к файлам машины клиента: файловых
     # аргументов (как в scripts/ci/http-smoke.sh) в схемах инструментов нет.
-    if ($r.Body -match '"save_to"') { throw 'serve --http tools/list has file arguments' }
+    if ($r.Body -match '"save_to"') { throw 'the HTTP server tools/list has file arguments' }
     Write-Info "tools/list: $(([regex]::Matches($r.Body, '"name":"[a-z0-9_]+"')).Count) tools"
   } finally {
     $client.Dispose()
     if (-not $p.HasExited) { $p.Kill() }
     $null = $p.WaitForExit(10000)
     $log = "$($out.Result)`n$($err.Result)"
-    if ($log -match 'panicked') { [Console]::Error.WriteLine($log); throw 'serve --http: panic' }
-    if ($log.Contains($Token)) { throw 'serve --http logged the token value' }
+    if ($log -match 'panicked') { [Console]::Error.WriteLine($log); throw 'the HTTP server: panic' }
+    if ($log.Contains($Token)) { throw 'the HTTP server logged the token value' }
     # stdout в HTTP-режиме не используется.
-    if ($out.Result.Trim()) { throw "serve --http wrote to stdout: $($out.Result)" }
+    if ($out.Result.Trim()) { throw "the HTTP server wrote to stdout: $($out.Result)" }
   }
 }
 
@@ -341,13 +342,7 @@ function Test-WithoutToken {
   if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.All); throw "auth status without a token: code $($r.Code)" }
   Assert-Match $r 'Token:\s+not found' 'auth status without a token'
   Assert-Match $r 'Settings:\s+none' 'auth status without a token'
-
-  Write-Step 'serve --status without a token'
-  $r = Invoke-Bin @('serve', '--status', '--profile', $SmokeProfile)
-  Assert-NoPanic $r 'serve --status'
-  if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.All); throw "serve --status without a token: code $($r.Code)" }
-  Assert-Match $r 'Token:\s+not found' 'serve --status without a token'
-  Assert-Match $r 'cannot start until the profile has a token' 'serve --status without a token'
+  Assert-Match $r 'cannot start until the profile has a token' 'auth status without a token'
 
   Write-Step 'serve without a token: a clear error is expected'
   $r = Invoke-McpSession
@@ -378,7 +373,7 @@ try {
   if ([SmokeCred]::Exists($Target)) { [SmokeCred]::Delete($Target) }
   Test-WithoutToken
 
-  Write-Step 'serve --http: health, 401 without a token, 400 without an organization, MCP initialize and tools/list'
+  Write-Step 'serve --http-config: health, 401 without a token, 400 without an organization, MCP initialize and tools/list'
   Invoke-HttpSmoke
 
   Write-Step 'Credential Manager: is it available in this logon session?'
@@ -391,7 +386,7 @@ try {
       Write-Step ('WARNING: Credential Manager is not available in the logon session of the runner ' +
         '(ERROR_NO_SUCH_LOGON_SESSION). Run the runner service under the user account with its ' +
         'password stored to test it. Skipping auth login, auth status, stdio serve and auth logout with a stored token.')
-      Write-Step 'Done: the binary runs, serve --http answers; Credential Manager was not tested'
+      Write-Step 'Done: the binary runs, the HTTP server answers; Credential Manager was not tested'
       return
     }
     throw
@@ -440,34 +435,43 @@ try {
   if ($r.Out -match '"readOnlyHint":false' -or $r.Out -match '"name":"create_page"') { throw 'write tools are registered with a read-only profile' }
   Write-Info "tools/list: $(([regex]::Matches($r.Out, '"name":"[a-z0-9_]+"')).Count) tools"
 
-  Write-Step 'serve --status --allow-write beyond the profile: an error is expected'
-  $r = Invoke-Bin @('serve', '--status', '--profile', $SmokeProfile, '--allow-write')
-  Assert-NoPanic $r 'serve --status --allow-write'
-  if ($r.Code -eq 0) { [Console]::Error.WriteLine($r.All); throw 'serve --status accepted --allow-write beyond the profile' }
-  Assert-Match $r 'allows only `read`' 'serve --status --allow-write'
+  Write-Step 'serve with a removed option: only a notice'
+  $r = Invoke-McpSession @('--allow-destructive')
+  Assert-NoPanic $r 'serve --allow-destructive'
+  Assert-NoToken $r 'serve --allow-destructive'
+  if ($r.Err -notmatch 'wiki-mcp ui') { [Console]::Error.WriteLine($r.All); throw 'serve did not explain the removed option' }
+  if ($r.Out -notmatch '"name":"setup_required"') { [Console]::Error.WriteLine($r.All); throw 'serve with a removed option has no notice for the agent' }
+  if ($r.Out -match '"name":"get_page"') { throw 'serve with a removed option has Wiki tools' }
 
-  # Уровень доступа — настройка профиля: флаги serve только сужают его.
   Write-Step 'Profile access: destructive'
   $profiles = (Get-Content -Raw $ProfilesFile) -replace 'allow_write = false', 'allow_write = true' -replace 'allow_destructive = false', 'allow_destructive = true'
   [IO.File]::WriteAllText($ProfilesFile, $profiles, (New-Object System.Text.UTF8Encoding $false))
   if ((Get-Content -Raw $ProfilesFile) -notmatch 'allow_destructive = true') { throw 'the profile did not get the destructive access' }
 
-  Write-Step 'serve --status --allow-destructive'
-  $r = Invoke-Bin @('serve', '--status', '--profile', $SmokeProfile, '--allow-destructive')
-  Assert-NoPanic $r 'serve --status'
-  Assert-NoToken $r 'serve --status'
-  if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.All); throw "serve --status: code $($r.Code)" }
-  Assert-Match $r 'Token:\s+stored' 'serve --status'
-  Assert-Match $r 'Access:\s+destructive \(read, write and delete tools' 'serve --status'
-  Assert-Match $r "Org:\s+Yandex 360 ``$OrgId``" 'serve --status'
+  Write-Step 'auth status: access from the profile'
+  $r = Invoke-Bin @('auth', 'status', '--skip-check', '--profile', $SmokeProfile)
+  Assert-NoPanic $r 'auth status'
+  Assert-NoToken $r 'auth status'
+  if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.All); throw "auth status: code $($r.Code)" }
+  Assert-Match $r 'Access:\s+destructive \(read, write and delete tools' 'auth status'
+  Assert-Match $r 'Approval:\s+not used on this platform' 'auth status'
 
-  Write-Step 'serve --allow-destructive: write and delete tools'
-  $r = Invoke-McpSession @('--allow-destructive')
-  Assert-NoPanic $r 'serve --allow-destructive'
-  Assert-NoToken $r 'serve --allow-destructive'
-  if ($r.Out -notmatch '"name":"create_page"') { [Console]::Error.WriteLine($r.All); throw 'no create_page with --allow-destructive' }
-  if ($r.Out -notmatch '"destructiveHint":true') { throw 'no delete tools with --allow-destructive' }
+  Write-Step 'serve: write and delete tools from the profile access'
+  $r = Invoke-McpSession
+  Assert-NoPanic $r 'serve (destructive profile)'
+  Assert-NoToken $r 'serve (destructive profile)'
+  if ($r.Out -notmatch '"name":"create_page"') { [Console]::Error.WriteLine($r.All); throw 'no create_page with the destructive profile' }
+  if ($r.Out -notmatch '"destructiveHint":true') { throw 'no delete tools with the destructive profile' }
   Write-Info "tools/list: $(([regex]::Matches($r.Out, '"name":"[a-z0-9_]+"')).Count) tools"
+
+  Write-Step 'serve: no delete tools with write access'
+  $profiles = $profiles -replace 'allow_destructive = true', 'allow_destructive = false'
+  [IO.File]::WriteAllText($ProfilesFile, $profiles, (New-Object System.Text.UTF8Encoding $false))
+  $r = Invoke-McpSession
+  Assert-NoPanic $r 'serve (write profile)'
+  Assert-NoToken $r 'serve (write profile)'
+  if ($r.Out -notmatch '"name":"create_page"') { [Console]::Error.WriteLine($r.All); throw 'no create_page with the write profile' }
+  if ($r.Out -match '"destructiveHint":true') { throw 'delete tools are registered with the write profile' }
 
   Write-Step 'auth logout --forget'
   $r = Invoke-Bin @('auth', 'logout', '--forget', '--profile', $SmokeProfile)

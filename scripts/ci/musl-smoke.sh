@@ -24,12 +24,11 @@
 #   - serve отвечает на MCP initialize и tools/list через stdio: с профилем
 #     только для чтения нет пишущих инструментов, но есть api_request и
 #     api_search;
-#   - serve --status --allow-write с профилем только для чтения завершается
-#     ошибкой: флаги только сужают права профиля;
-#   - после правки profiles.toml (allow_destructive и allow_path) serve
-#     --status с --allow-destructive без --allow-write показывает уровень
-#     destructive, тип токена, организацию и разрешённые каталоги, а в MCP-сессии
-#     есть пишущие и удаляющие инструменты;
+#   - serve с удалённым флагом не даёт инструментов Wiki, только подсказку;
+#   - после правки profiles.toml (allow_destructive и allow_path; на Linux
+#     одобрения нет) auth status показывает уровень destructive и разрешённые
+#     каталоги, в MCP-сессии есть пишущие и удаляющие инструменты, а с правами
+#     записи удаляющих нет;
 #   - auth logout удаляет запись.
 # Токен и ID организации — фиктивные значения, к Wiki API скрипт не
 # обращается: MCP-сессия не вызывает инструменты.
@@ -87,7 +86,7 @@ no_token() {
 
 # MCP-сессия через stdio: initialize, initialized, tools/list. Пауза перед
 # закрытием stdin даёт серверу ответить: на EOF он завершается. Аргументы —
-# дополнительные флаги serve.
+# дополнительные аргументы serve.
 mcp_session() {
   {
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"musl-smoke","version":"0"}}}'
@@ -247,17 +246,20 @@ if grep -q '"readOnlyHint":false' "$WORK/mcp.out" || grep -q '"name":"create_pag
 fi
 log "    tools/list: $(grep -o '"name":"[a-z0-9_]*"' "$WORK/mcp.out" | wc -l | tr -d ' ') инструментов"
 
-log "==> serve --status --allow-write сверх прав профиля: ожидается ошибка"
-if "$BIN" serve --status --profile "$PROFILE" --allow-write >"$WORK/serve-status.out" 2>&1; then
-  cat "$WORK/serve-status.out" >&2
-  die "serve --status принял --allow-write сверх прав профиля"
+log "==> serve с удалённым флагом: только подсказка"
+mcp_session --allow-destructive || true
+no_panic "$WORK/mcp.err" "serve --allow-destructive"
+no_token "$WORK/mcp.out" "serve --allow-destructive"
+no_token "$WORK/mcp.err" "serve --allow-destructive"
+grep -q 'wiki-mcp ui' "$WORK/mcp.err" \
+  || { cat "$WORK/mcp.err" >&2; die "serve не объяснил, что флаг удалён"; }
+grep -q '"name":"setup_required"' "$WORK/mcp.out" \
+  || { cat "$WORK/mcp.out" "$WORK/mcp.err" >&2; die "serve с удалённым флагом не дал подсказку агенту"; }
+if grep -q '"name":"get_page"' "$WORK/mcp.out"; then
+  die "serve с удалённым флагом дал инструменты Wiki"
 fi
-no_panic "$WORK/serve-status.out" "serve --status --allow-write"
-grep -q "allows only \`read\`" "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status завершился без ожидаемой ошибки"; }
 
 log "==> Права профиля: destructive и каталог $WORK"
-# Уровень доступа и каталоги — настройки профиля; флаги serve только сужают их.
 awk -v dir="$WORK" '
   $0 == "allow_write = false" { print "allow_write = true"; next }
   $0 == "allow_destructive = false" { print "allow_destructive = true"; print "allow_path = [\"" dir "\"]"; next }
@@ -267,30 +269,36 @@ cat "$WORK/profiles.toml" >"$PROFILES"
 grep -q 'allow_destructive = true' "$PROFILES" || { cat "$PROFILES" >&2; die "профиль не получил уровень destructive"; }
 grep -qF "allow_path = [\"$WORK\"]" "$PROFILES" || { cat "$PROFILES" >&2; die "профиль не получил каталог"; }
 
-log "==> serve --status --allow-destructive"
-"$BIN" serve --status --profile "$PROFILE" --allow-destructive --allow-path "$WORK" \
-  >"$WORK/serve-status.out" 2>&1 \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status завершился с ошибкой"; }
-no_panic "$WORK/serve-status.out" "serve --status"
-no_token "$WORK/serve-status.out" "serve --status"
-grep -q 'Access: *destructive (read, write and delete tools' "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал уровень destructive"; }
-grep -q 'Type: *Yandex Cloud IAM token' "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал тип токена"; }
-grep -q "Org: *Yandex 360 \`$ORG_ID\`" "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал организацию"; }
-grep -q '^Files: ' "$WORK/serve-status.out" \
-  || { cat "$WORK/serve-status.out" >&2; die "serve --status не показал разрешённые каталоги"; }
-sed 's/^/    /' "$WORK/serve-status.out" >&2
+log "==> auth status: права из профиля"
+"$BIN" auth status --skip-check --profile "$PROFILE" >"$WORK/status.out" 2>&1 \
+  || { cat "$WORK/status.out" >&2; die "auth status завершился с ошибкой"; }
+no_panic "$WORK/status.out" "auth status"
+no_token "$WORK/status.out" "auth status"
+grep -q 'Access: *destructive (read, write and delete tools' "$WORK/status.out" \
+  || { cat "$WORK/status.out" >&2; die "auth status не показал уровень destructive из профиля"; }
+grep -q '^Files: ' "$WORK/status.out" \
+  || { cat "$WORK/status.out" >&2; die "auth status не показал разрешённые каталоги"; }
+sed 's/^/    /' "$WORK/status.out" >&2
 
-log "==> serve --allow-destructive: пишущие и удаляющие инструменты"
-mcp_session --allow-destructive || true
-no_panic "$WORK/mcp.err" "serve --allow-destructive"
+log "==> serve: пишущие и удаляющие инструменты из прав профиля"
+mcp_session || true
+no_panic "$WORK/mcp.err" "serve (профиль destructive)"
 grep -q '"name":"create_page"' "$WORK/mcp.out" \
-  || { cat "$WORK/mcp.out" "$WORK/mcp.err" >&2; die "с --allow-destructive нет create_page"; }
+  || { cat "$WORK/mcp.out" "$WORK/mcp.err" >&2; die "с профилем destructive нет create_page"; }
 grep -q '"destructiveHint":true' "$WORK/mcp.out" \
-  || die "с --allow-destructive нет удаляющих инструментов"
+  || die "с профилем destructive нет удаляющих инструментов"
 log "    tools/list: $(grep -o '"name":"[a-z0-9_]*"' "$WORK/mcp.out" | wc -l | tr -d ' ') инструментов"
+
+log "==> serve: с правами записи удаляющих инструментов нет"
+sed -e 's/allow_destructive = true/allow_destructive = false/' "$PROFILES" >"$WORK/profiles.toml"
+cat "$WORK/profiles.toml" >"$PROFILES"
+mcp_session || true
+no_panic "$WORK/mcp.err" "serve (профиль write)"
+grep -q '"name":"create_page"' "$WORK/mcp.out" \
+  || { cat "$WORK/mcp.out" "$WORK/mcp.err" >&2; die "с профилем write нет create_page"; }
+if grep -q '"destructiveHint":true' "$WORK/mcp.out"; then
+  die "с профилем write есть удаляющие инструменты"
+fi
 
 log "==> auth logout"
 "$BIN" auth logout --profile "$PROFILE" >"$WORK/logout.out" 2>&1 \

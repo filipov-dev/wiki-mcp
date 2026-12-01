@@ -192,7 +192,7 @@ async fn read_only_server_end_to_end() {
     assert!(message.contains("Page not found"), "{message}");
     assert!(!message.contains(TEST_TOKEN));
 
-    // Инструмент записи не зарегистрирован, вызов объясняет, какой флаг нужен.
+    // Инструмент записи не зарегистрирован, вызов объясняет, какой нужен уровень.
     let result = call(
         &client,
         "create_page",
@@ -211,7 +211,7 @@ async fn read_only_server_end_to_end() {
         "{}",
         text(&result)
     );
-    // Набор выключен — подсказка про --toolsets.
+    // Набор выключен — подсказка про набор.
     let result = call(&client, "list_spaces", json!({})).await;
     assert_eq!(result.is_error, Some(true));
     assert!(
@@ -610,7 +610,7 @@ async fn api_search_finds_disabled_operations() {
     assert_eq!(access["registered"], false);
     assert_eq!(
         access["enable_with"],
-        "`destructive` access for the server's profile (`wiki-mcp ui`) and --toolsets access"
+        "`destructive` access and toolset `access` for the server's profile (`wiki-mcp ui`)"
     );
 
     let result = call(&client, API_SEARCH_TOOL, json!({"tool_name": "get_grid"})).await;

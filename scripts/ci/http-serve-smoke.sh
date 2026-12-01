@@ -1,13 +1,13 @@
 #!/bin/sh
 # HTTP-режим статического бинарника в чистом образе (Alpine, Debian slim):
-# запускает serve --http на loopback и прогоняет scripts/ci/http-smoke.sh.
-# POSIX sh: в Alpine нет bash.
+# запускает serve --http-config с временным файлом настроек на loopback и
+# прогоняет scripts/ci/http-smoke.sh. POSIX sh: в Alpine нет bash.
 #
 #   scripts/ci/http-serve-smoke.sh <binary>
 #
 # Нужен curl: если его нет, ставится через apk или apt-get (нужен root). В Debian
 # slim вместе с ним ставится ca-certificates: без корневых сертификатов системы
-# serve не создаёт HTTPS-клиент Wiki API. Сначала проверяется, что serve --http
+# serve не создаёт HTTPS-клиент Wiki API. Сначала проверяется, что HTTP-сервер
 # без корневых сертификатов (если их нет) завершается понятной ошибкой, а не
 # паникой. К Wiki API проверка не обращается.
 set -eu
@@ -37,32 +37,39 @@ trap cleanup EXIT
 
 log "==> serve --help описывает HTTP-режим"
 "$BIN" serve --help >"$WORK/help.out" 2>&1 || { cat "$WORK/help.out" >&2; die "serve --help"; }
-for flag in --http --listen --allowed-host --allowed-origin --org-id --cloud-org-id; do
-  grep -q -- "$flag" "$WORK/help.out" || die "serve --help: нет $flag"
+for field in --http-config listen allowed_hosts allowed_origins org_id cloud_org_id; do
+  grep -q -- "$field" "$WORK/help.out" || die "serve --help: нет $field"
 done
 
-log "==> Флаги stdio-режима с --http — ошибка запуска"
-for extra in "--profile x" "--allow-path /tmp" "--status"; do
-  # shellcheck disable=SC2086
-  if "$BIN" serve --http $extra >"$WORK/conflict.out" 2>&1; then
-    die "serve --http $extra не завершился ошибкой"
-  fi
-  grep -q 'cannot be used with' "$WORK/conflict.out" \
-    || { cat "$WORK/conflict.out" >&2; die "serve --http $extra: неожиданная ошибка"; }
-done
+CONFIG="$WORK/http.toml"
+printf 'listen = "127.0.0.1:%s"\n' "$PORT" >"$CONFIG"
+
+log "==> --http-config вместе с --profile — ошибка запуска"
+if "$BIN" serve --http-config "$CONFIG" --profile x >"$WORK/conflict.out" 2>&1; then
+  die "serve --http-config --profile не завершился ошибкой"
+fi
+grep -q 'cannot be used with' "$WORK/conflict.out" \
+  || { cat "$WORK/conflict.out" >&2; die "serve --http-config --profile: неожиданная ошибка"; }
+
+log "==> Прежний запуск HTTP-сервера флагами объясняет, что изменилось"
+if "$BIN" serve --http --listen "127.0.0.1:$PORT" </dev/null >"$WORK/removed.out" 2>"$WORK/removed.err"; then
+  die "serve --http не завершился ошибкой"
+fi
+grep -q -- '--http-config' "$WORK/removed.err" \
+  || { cat "$WORK/removed.err" >&2; die "serve --http: нет подсказки про --http-config"; }
 
 # Debian slim: корневых сертификатов нет — понятная ошибка вместо паники.
 if [ ! -e /etc/ssl/certs/ca-certificates.crt ]; then
-  log "==> serve --http без корневых сертификатов"
-  if "$BIN" serve --http --listen "127.0.0.1:$PORT" >"$WORK/no-ca.out" 2>"$WORK/no-ca.err"; then
-    die "serve --http без корневых сертификатов не завершился ошибкой"
+  log "==> serve --http-config без корневых сертификатов"
+  if "$BIN" serve --http-config "$CONFIG" >"$WORK/no-ca.out" 2>"$WORK/no-ca.err"; then
+    die "serve --http-config без корневых сертификатов не завершился ошибкой"
   fi
   if grep -q 'panicked' "$WORK/no-ca.err"; then
     cat "$WORK/no-ca.err" >&2
-    die "serve --http без корневых сертификатов: паника"
+    die "serve --http-config без корневых сертификатов: паника"
   fi
   grep -q 'Wiki API client' "$WORK/no-ca.err" \
-    || { cat "$WORK/no-ca.err" >&2; die "serve --http без корневых сертификатов: неожиданная ошибка"; }
+    || { cat "$WORK/no-ca.err" >&2; die "serve --http-config без корневых сертификатов: неожиданная ошибка"; }
 fi
 
 if ! command -v curl >/dev/null 2>&1 || [ ! -e /etc/ssl/certs/ca-certificates.crt ]; then
@@ -77,8 +84,8 @@ if ! command -v curl >/dev/null 2>&1 || [ ! -e /etc/ssl/certs/ca-certificates.cr
   fi
 fi
 
-log "==> serve --http на 127.0.0.1:$PORT"
-"$BIN" serve --http --listen "127.0.0.1:$PORT" >"$WORK/serve.out" 2>"$WORK/serve.err" &
+log "==> serve --http-config на 127.0.0.1:$PORT"
+"$BIN" serve --http-config "$CONFIG" >"$WORK/serve.out" 2>"$WORK/serve.err" &
 PID=$!
 
 i=0
@@ -91,7 +98,7 @@ until curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; do
   sleep 0.2
 done
 grep -q "wiki-mcp: MCP endpoint http://127.0.0.1:$PORT/mcp" "$WORK/serve.err" \
-  || { cat "$WORK/serve.err" >&2; die "serve --http не напечатал адрес эндпоинта"; }
+  || { cat "$WORK/serve.err" >&2; die "serve --http-config не напечатал адрес эндпоинта"; }
 
 sh "$(dirname "$0")/http-smoke.sh" "http://127.0.0.1:$PORT"
 
@@ -105,20 +112,20 @@ wait "$PID" || status=$?
 PID=""
 kill "$WATCHDOG" 2>/dev/null || true
 wait "$WATCHDOG" 2>/dev/null || true
-[ "$status" -eq 0 ] || { cat "$WORK/serve.err" >&2; die "serve --http завершился с кодом $status (SIGTERM)"; }
+[ "$status" -eq 0 ] || { cat "$WORK/serve.err" >&2; die "serve --http-config завершился с кодом $status (SIGTERM)"; }
 
 # stdout в HTTP-режиме не используется: там не должно быть ничего.
 if [ -s "$WORK/serve.out" ]; then
   cat "$WORK/serve.out" >&2
-  die "serve --http писал в stdout"
+  die "serve --http-config писал в stdout"
 fi
 if grep -q 'panicked' "$WORK/serve.err"; then
   cat "$WORK/serve.err" >&2
-  die "serve --http: паника"
+  die "serve --http-config: паника"
 fi
 # Фиктивные токен и организация из http-smoke.sh не попадают в логи.
 if grep -q -e 'http-smoke-dummy-token' -e 'http-smoke-org' "$WORK/serve.err"; then
   cat "$WORK/serve.err" >&2
-  die "фиктивный токен или ID организации в логах serve --http"
+  die "фиктивный токен или ID организации в логах serve --http-config"
 fi
 log "==> Готово: HTTP-режим работает"

@@ -3,10 +3,12 @@
 //! Сценарий: OAuth-приложение пользователя (`ClientID` в профиле; при первом запуске —
 //! инструкция и страница создания приложения) → организация → токен по ссылке авторизации
 //! приложения, скрытым вводом → проверка `GET /v1/users/me` → токен в системное хранилище,
-//! настройки в `profiles.toml` (права — только если заданы флаги; на macOS повышение прав
-//! одобряется Touch ID или паролем) → запись сервера в конфигурацию клиента после
-//! подтверждения, без флагов доступа. Токен не проходит через агента и не попадает ни в
-//! аргументы, ни в конфигурацию клиента.
+//! учётная запись в `profiles.toml` → запись сервера в конфигурацию клиента после
+//! подтверждения. Токен не проходит через агента и не попадает ни в аргументы, ни в
+//! конфигурацию клиента.
+//!
+//! Настройки профиля (права, наборы и остальное) `connect` не меняет: новый профиль — только
+//! чтение, остальное — в `wiki-mcp ui`.
 //!
 //! Без флагов IAM `connect` работает с OAuth-токеном приложения пользователя: тип токена
 //! профиля становится `oauth`, сохранённый IAM-токен не оставляется.
@@ -19,18 +21,16 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, bail};
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalStore, Presence};
-use mcp_kit::{AccessLevel, ProfileAccess};
+use mcp_kit::AccessLevel;
 use wiki_api::Organization;
 use wiki_api::auth::{AuthError, KeyringStore, TokenStore};
 use wiki_api::iam::{IamSource, KeyExchange};
-use wiki_mcp_core::toolsets;
 
 use crate::browser::{BrowserDecision, BrowserEnv, decide};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
-use crate::clients::{ClientKind, DEFAULT_SERVER_NAME, EXE_STEM, Scope, ServerSpec, codex};
+use crate::clients::{ClientKind, DEFAULT_SERVER_NAME, Scope, ServerSpec, codex};
 use crate::login::{
     apply_yc_flags, check_iam, check_new_token, org_from_flags, resolve_iam_org, resolve_org,
     save_service_account_key, save_token, service_account_key,
@@ -51,13 +51,11 @@ can reuse the application saved in another profile and go straight to the token.
 
 The token is obtained from the authorization link of your application, read with hidden \
 input, checked with GET /v1/users/me and stored only in the system keychain under the profile \
-name. The client config gets only the command `wiki-mcp serve --profile <profile> ...` \
-without access flags; never the token.
+name. The client config gets only the command `wiki-mcp serve --profile <profile>`, never the \
+token.
 
-The access is a setting of the profile: --allow-write and --allow-destructive change it \
-(without them the profile keeps its access, read-only for a new profile), and `wiki-mcp ui` \
-changes it later. On macOS, raising the access asks for Touch ID or the macOS password; access \
-that is not approved does not take effect.
+A new profile is read-only. connect does not change the settings of an existing profile: the \
+access, toolsets and other settings are changed only in `wiki-mcp ui`.
 
 Links open in the default browser; over SSH, without a graphical session or with \
 --no-browser they are only printed.
@@ -84,17 +82,6 @@ pub struct ConnectArgs {
     /// Where to register the server in the client. Codex supports only `user`.
     #[arg(long, value_enum, default_value_t = Scope::User)]
     pub scope: Scope,
-    /// Set the access of the profile to write: tools that create or modify data in Wiki.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Set the access of the profile to destructive: also tools that delete data or change
-    /// access rights in Wiki (implies --allow-write).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable, or `all` (passed to `serve --toolsets`).
-    /// Default: the default set of `serve`.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
     /// ClientID of your Yandex OAuth application (32 hex characters). Saved in the profile.
     #[arg(long, value_name = "ID")]
     pub client_id: Option<String>,
@@ -171,10 +158,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         ClientKind::ClaudeCode => PathBuf::new(),
     };
     let verifier = (!args.skip_check).then(ApiVerifier::default);
-    let approvals = approval::platform_store(EXE_STEM);
-    let presence = approval::platform_presence();
     let mut env = ConnectEnv {
-        approval: approvals.as_deref().zip(presence.as_deref()),
         store: &KeyringStore,
         repo: &ProfileRepo::open_default()?,
         verifier: verifier.as_ref(),
@@ -189,8 +173,6 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
 
 /// Зависимости `connect`; в тестах подменяются хранилищем в памяти и временными каталогами.
 pub struct ConnectEnv<'a, V> {
-    /// Одобрение прав (macOS); `None` — платформа без одобрения.
-    pub approval: Option<(&'a dyn ApprovalStore, &'a dyn Presence)>,
     pub store: &'a dyn TokenStore,
     pub repo: &'a ProfileRepo,
     /// Проверка токена; `None` — `--skip-check`.
@@ -201,21 +183,6 @@ pub struct ConnectEnv<'a, V> {
     pub codex_home: PathBuf,
     /// Открывать ли ссылки в браузере (решается в `run` по флагу и окружению).
     pub browser: BrowserDecision,
-}
-
-/// Наборы инструментов из флага: проверяются той же функцией, что и в `serve`.
-///
-/// `all` сохраняется как есть, а не раскрывается в текущий список: так наборы, которые
-/// появятся в новых версиях, включатся без повторного `connect`.
-fn normalize_toolsets(values: &[String]) -> anyhow::Result<Vec<String>> {
-    let names = toolsets::normalize_toolsets(values).map_err(|err| anyhow!(err))?;
-    if values
-        .iter()
-        .any(|value| value.trim() == toolsets::ALL_TOOLSETS)
-    {
-        return Ok(vec![toolsets::ALL_TOOLSETS.to_owned()]);
-    }
-    Ok(names)
 }
 
 /// OAuth-приложение, уже сохранённое в другом профиле: `connect` для следующего агента
@@ -267,7 +234,6 @@ pub async fn connect<V: TokenVerifier>(
     validate_profile_name(&profile)?;
 
     // Всё, что можно проверить без вопросов, — до первого вопроса пользователю.
-    let toolsets = normalize_toolsets(&args.toolsets)?;
     let org_flags = org_from_flags(args.org_id.as_deref(), args.cloud_org_id.as_deref())?;
     let client_id_flag = args
         .client_id
@@ -275,20 +241,7 @@ pub async fn connect<V: TokenVerifier>(
         .map(normalize_client_id)
         .transpose()?;
     let mut settings = env.repo.get(&profile)?.unwrap_or_default();
-    // Флаги доступа меняют права профиля, а в регистрацию не попадают.
-    let requested_level = AccessLevel::requested_by_flags(args.allow_write, args.allow_destructive);
-    let writes = requested_level.map_or(settings.writes_allowed(), |level| {
-        level.allows(AccessLevel::Write)
-    });
-    let spec = ServerSpec::new(
-        &args.name,
-        &env.exe,
-        &profile,
-        &ProfileSettings {
-            toolsets: toolsets.clone(),
-            ..Default::default()
-        },
-    )?;
+    let spec = ServerSpec::new(&args.name, &env.exe, &profile)?;
     let iam_source = args.iam_source(&settings)?;
     // Источник IAM-токенов проверяется до первого вопроса: настройки `yc` и файл ключа.
     let iam = match iam_source {
@@ -340,7 +293,6 @@ pub async fn connect<V: TokenVerifier>(
         let flags = OAuthFlags {
             org: org_flags,
             client_id: client_id_flag,
-            allow_write: writes,
         };
         let org = oauth_token(env, args, &profile, &mut settings, flags).await?;
         settings.use_stored_token(TokenType::OAuth);
@@ -348,10 +300,7 @@ pub async fn connect<V: TokenVerifier>(
     }
 
     settings.client = Some(client.name().to_owned());
-    if let Some(level) = requested_level {
-        change_access(env.ui, env.approval, &profile, &mut settings, level);
-    }
-    settings.toolsets = toolsets;
+    let access = settings.config().access.summary();
     env.repo.upsert(&profile, settings)?;
     env.ui.say(&format!(
         "Profile `{profile}` saved to {}.",
@@ -379,43 +328,17 @@ pub async fn connect<V: TokenVerifier>(
             client.name()
         ));
     }
+    env.ui.say(&format!(
+        "Access: {access}. Change the access, toolsets and other settings of the profile with \
+         `wiki-mcp ui`."
+    ));
     Ok(())
-}
-
-/// Меняет уровень доступа профиля (каталоги профиля остаются). На macOS повышение сначала
-/// одобряется владельцем; отказ не останавливает `connect`: профиль сохраняет прежние права.
-fn change_access(
-    ui: &mut dyn Ui,
-    approval: Option<(&dyn ApprovalStore, &dyn Presence)>,
-    profile: &str,
-    settings: &mut ProfileSettings,
-    level: AccessLevel,
-) {
-    let before = settings.access();
-    let access = ProfileAccess::new(level, before.allow_path.clone());
-    let what = format!("{EXE_STEM} profile \"{profile}\"");
-    match approval::save_access_with(approval, profile, &what, &access, |access| {
-        settings.set_access(access);
-        Ok(())
-    }) {
-        Ok(saved) if saved.prompted => ui.say(&format!(
-            "Access `{}` approved on this Mac.",
-            saved.access.summary()
-        )),
-        Ok(_) => {}
-        Err(err) => ui.say(&format!(
-            "The access was not changed: {err}. Profile `{profile}` keeps `{}` access; change \
-             it later with `wiki-mcp ui`.",
-            before.summary()
-        )),
-    }
 }
 
 /// Флаги OAuth, проверенные до первого вопроса пользователю.
 struct OAuthFlags {
     org: Option<Organization>,
     client_id: Option<String>,
-    allow_write: bool,
 }
 
 /// OAuth: приложение пользователя, организация и токен профиля (рабочий сохранённый можно
@@ -430,9 +353,10 @@ async fn oauth_token<V: TokenVerifier>(
     let OAuthFlags {
         org: org_flags,
         client_id: client_id_flag,
-        allow_write,
     } = flags;
     let profile = profile.to_owned();
+    // Для подсказки о праве `wiki:write` OAuth-приложения.
+    let allow_write = settings.config().access.level.allows(AccessLevel::Write);
 
     // OAuth-приложение пользователя. `ClientID` сохраняется сразу, чтобы повторный запуск
     // после ошибки на следующих шагах не спрашивал его снова.
@@ -543,7 +467,8 @@ async fn oauth_token<V: TokenVerifier>(
 mod tests {
     use std::fs;
 
-    use mcp_kit::approval::testing::{FakePresence, MemoryStore as MemoryApprovals};
+    use mcp_kit::ProfileAccess;
+    use mcp_kit::settings::{Limits, ProfileConfig};
     use wiki_api::ApiToken;
     use wiki_api::auth::MemoryStore;
 
@@ -567,8 +492,6 @@ mod tests {
         ui: ScriptedUi,
         codex_home: PathBuf,
         browser: BrowserDecision,
-        /// Одобрение прав, как на macOS; `None` — как на Linux и Windows.
-        approval: Option<(MemoryApprovals, FakePresence)>,
     }
 
     impl Fixture {
@@ -585,7 +508,6 @@ mod tests {
                 ui: ScriptedUi::default(),
                 codex_home: dir.path().join("codex"),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
-                approval: None,
                 _dir: dir,
             }
         }
@@ -617,12 +539,7 @@ mod tests {
         }
 
         async fn connect(&mut self, args: &ConnectArgs) -> anyhow::Result<()> {
-            let approval = self
-                .approval
-                .as_ref()
-                .map(|(store, presence)| (store as &dyn ApprovalStore, presence as &dyn Presence));
             let mut env = ConnectEnv {
-                approval,
                 store: &self.store,
                 repo: &self.repo,
                 verifier: (!self.skip_check).then_some(&self.verifier),
@@ -646,9 +563,6 @@ mod tests {
             profile: None,
             name: DEFAULT_SERVER_NAME.into(),
             scope: Scope::User,
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
             client_id: None,
             org_id: None,
             cloud_org_id: None,
@@ -674,31 +588,19 @@ mod tests {
         // ClientID, тип и ID организации, подтверждение записи конфига.
         fx.answers(&[CLIENT_ID, "1", "42", "y"]);
         fx.tokens(&[" good-token \n"]);
-        let mut args = args(ClientKind::Codex);
-        args.allow_write = true;
-        args.toolsets = vec!["pages".into(), " ".into(), "pages".into()];
-
-        fx.connect(&args).await.unwrap();
+        fx.connect(&args(ClientKind::Codex)).await.unwrap();
 
         assert_eq!(fx.store.get("codex").unwrap().expose(), "good-token");
         let settings = fx.repo.get("codex").unwrap().unwrap();
         assert_eq!(settings.client.as_deref(), Some("codex"));
         assert_eq!(settings.client_id.as_deref(), Some(CLIENT_ID));
+        assert_eq!(settings.config(), ProfileConfig::default());
         assert_eq!(settings.org.unwrap().header(), ("X-Org-Id", "42"));
-        assert!(settings.allow_write);
-        assert!(!settings.allow_destructive);
-        assert_eq!(settings.toolsets, ["pages"]);
 
         let config = fx.codex_config().unwrap();
         assert!(config.contains("[mcp_servers.wiki]"), "{config}");
         assert!(
-            config.contains(&toml_args(&[
-                "serve",
-                "--profile",
-                "codex",
-                "--toolsets",
-                "pages"
-            ])),
+            config.contains(&toml_args(&["serve", "--profile", "codex"])),
             "{config}"
         );
         // Сначала страница создания приложения, затем ссылка авторизации этого приложения.
@@ -710,6 +612,11 @@ mod tests {
         assert!(output.contains("wiki:write"), "{output}");
         assert!(output.contains("verification_code"), "{output}");
         assert!(output.contains("test-user"), "{output}");
+        assert!(
+            output.contains("Access: read. Change the access"),
+            "{output}"
+        );
+        assert!(output.contains("`wiki-mcp ui`"), "{output}");
         // Токен не выводится и не попадает ни в конфиг клиента, ни в профили.
         assert!(!output.contains("good-token"));
         assert!(!config.contains("good-token"));
@@ -780,74 +687,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_flags_change_the_profile_not_the_registration() {
-        let cases = [(false, false), (true, false), (false, true), (true, true)];
-        for (write, destructive) in cases {
-            let mut fx = Fixture::new().with_profile("codex");
-            fx.tokens(&["good-token"]);
-            let mut args = args(ClientKind::Codex);
-            args.allow_write = write;
-            args.allow_destructive = destructive;
-            args.yes = true;
-            fx.connect(&args).await.unwrap();
-
-            let settings = fx.repo.get("codex").unwrap().unwrap();
-            assert_eq!(settings.allow_write, write || destructive);
-            assert_eq!(settings.allow_destructive, destructive);
-
-            let config = fx.codex_config().unwrap();
-            assert!(
-                config.contains(&toml_args(&["serve", "--profile", "codex"])),
-                "{config}"
-            );
-        }
-
-        // Без флагов права профиля не меняются.
+    async fn existing_profile_keeps_its_settings() {
         let mut fx = Fixture::new().with_profile("codex");
         let mut settings = fx.repo.get("codex").unwrap().unwrap();
-        settings.allow_write = true;
+        let config = ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Destructive, vec!["/data".into()]),
+            toolsets: vec!["grids".into()],
+            dynamic_toolsets: true,
+            tools_file: vec!["/team.toml".into()],
+            limits: Limits {
+                timeout: Some(5),
+                max_response_bytes: Some(1000),
+                log_level: Some("debug".into()),
+            },
+        };
+        settings.set_config(&config);
         fx.repo.upsert("codex", settings).unwrap();
         fx.tokens(&["good-token"]);
         let mut args = args(ClientKind::Codex);
         args.yes = true;
         fx.connect(&args).await.unwrap();
-        assert!(fx.repo.get("codex").unwrap().unwrap().allow_write);
+        let saved = fx.repo.get("codex").unwrap().unwrap();
+        assert_eq!(saved.config(), config);
+        assert_eq!(saved.client.as_deref(), Some("codex"));
+        // Приложению нужно право записи, раз оно есть у профиля.
+        let text = fx.ui.text();
+        assert!(text.contains("wiki:write"), "{text}");
+        assert!(text.contains("Access: destructive"), "{text}");
     }
 
+    /// Своя запись прежней версии с флагами заменяется, как и раньше.
     #[tokio::test]
-    async fn raising_access_needs_approval_on_macos() {
+    async fn own_entry_with_removed_flags_is_replaced() {
         let mut fx = Fixture::new().with_profile("codex");
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(false)));
+        fs::create_dir_all(&fx.codex_home).unwrap();
+        let old = [
+            "serve",
+            "--profile",
+            "codex",
+            "--allow-write",
+            "--toolsets",
+            "pages",
+        ];
+        fs::write(
+            codex::config_path(&fx.codex_home),
+            format!(
+                "[mcp_servers.wiki]\ncommand = {TEST_EXE:?}\n{}\nenv = {{ RUST_LOG = \"info\" }}\n",
+                toml_args(&old)
+            ),
+        )
+        .unwrap();
         fx.tokens(&["good-token"]);
         let mut args = args(ClientKind::Codex);
-        args.allow_destructive = true;
         args.yes = true;
         fx.connect(&args).await.unwrap();
-        // Отказ: права прежние, но токен, профиль и регистрация сохранены.
-        let settings = fx.repo.get("codex").unwrap().unwrap();
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        let text = fx.ui.text();
-        assert!(text.contains("The access was not changed"), "{text}");
-        assert!(text.contains("`wiki-mcp ui`"), "{text}");
-        assert!(fx.codex_config().is_some());
-        assert_eq!(fx.store.get("codex").unwrap().expose(), "good-token");
-
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(true)));
-        fx.ui = ScriptedUi::default();
-        fx.connect(&args).await.unwrap();
-        let settings = fx.repo.get("codex").unwrap().unwrap();
-        assert!(settings.allow_destructive);
-        let (approvals, presence) = fx.approval.as_ref().unwrap();
-        assert_eq!(presence.asked.get(), 1);
-        assert_eq!(
-            approvals.load("codex").unwrap().unwrap().level,
-            AccessLevel::Destructive
-        );
+        let config = fx.codex_config().unwrap();
         assert!(
-            fx.ui.text().contains("approved on this Mac"),
-            "{}",
-            fx.ui.text()
+            config.contains(&toml_args(&["serve", "--profile", "codex"])),
+            "{config}"
         );
+        assert!(config.contains("RUST_LOG"), "{config}");
+        assert!(!config.contains("--allow-write"), "{config}");
+        // Права из флагов в профиль не переносятся.
+        let saved = fx.repo.get("codex").unwrap().unwrap();
+        assert!(saved.config().access.is_read_only());
     }
 
     #[tokio::test]
@@ -1046,41 +949,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn toolsets_all_is_kept_for_serve() {
-        let mut fx = Fixture::new();
-        fx.answers(&[CLIENT_ID, "1", "42", "y"]);
-        fx.tokens(&["good-token"]);
-        let mut args = args(ClientKind::Codex);
-        args.allow_destructive = true;
-        args.toolsets = vec!["pages".into(), " all ".into()];
-
-        fx.connect(&args).await.unwrap();
-
-        let settings = fx.repo.get("codex").unwrap().unwrap();
-        assert!(settings.allow_destructive);
-        assert_eq!(settings.toolsets, ["all"]);
-        let config = fx.codex_config().unwrap();
-        assert!(
-            config.contains(&toml_args(&[
-                "serve",
-                "--profile",
-                "codex",
-                "--toolsets",
-                "all"
-            ])),
-            "{config}"
-        );
-    }
-
-    #[tokio::test]
     async fn invalid_input_fails_before_questions() {
         let mut cases = Vec::new();
         let mut codex_project = args(ClientKind::Codex);
         codex_project.scope = Scope::Project;
         cases.push((codex_project, "--scope user"));
-        let mut toolset = args(ClientKind::Codex);
-        toolset.toolsets = vec!["nope".into()];
-        cases.push((toolset, "unknown toolset `nope`"));
         let mut client_id = args(ClientKind::Codex);
         client_id.client_id = Some("abc".into());
         cases.push((client_id, "invalid ClientID"));

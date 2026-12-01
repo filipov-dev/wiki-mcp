@@ -1,5 +1,5 @@
-# Dockerfile копирует только Cargo.toml, Cargo.lock и crates/ (вместе со спецификацией
-# crates/wiki-api/spec/); остальное в контекст сборки не нужно.
+# Dockerfile копирует только Cargo.toml, Cargo.lock, docker/ и crates/ (вместе со
+# спецификацией crates/wiki-api/spec/); остальное в контекст сборки не нужно.
 target
 **/target
 .git
@@ -8,6 +8,7 @@ target
 .cache
 docs
 scripts
+/http*.toml
 *.md
 !crates/**/*.md
 .env

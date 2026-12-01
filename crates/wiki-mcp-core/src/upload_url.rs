@@ -493,10 +493,7 @@ pub(crate) async fn run(
     extensions: &Extensions,
 ) -> Result<String, ToolError> {
     let urls = urls.ok_or_else(|| {
-        ToolError::new(
-            "upload URLs are not available on this server: they need the HTTP transport \
-             (`wiki-mcp serve --http`)",
-        )
+        ToolError::new("upload URLs are not available on this server: they need the HTTP transport")
     })?;
     reject_unknown(args, ARGUMENTS)?;
     let limits = urls.limits();

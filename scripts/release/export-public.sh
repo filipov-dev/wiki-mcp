@@ -55,6 +55,8 @@ REQUIRED_PATHS=(
   Cargo.toml
   Cargo.lock
   crates
+  docker
+  http.example.toml
   README.md
   LICENSE-MIT
   LICENSE-APACHE
