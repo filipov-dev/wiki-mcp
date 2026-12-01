@@ -55,7 +55,7 @@ pub fn app_instructions(profile: &str, allow_write: bool) -> String {
         "Yandex Wiki read (wiki:read) and write (wiki:write)"
     } else {
         "Yandex Wiki read (wiki:read); add wiki:write only if the agent will change data \
-         (connect --allow-write)"
+         (the write access of the profile is set with wiki-mcp ui)"
     };
     format!(
         "Profile `{profile}` has no OAuth application yet. Create your own one in Yandex OAuth:\n\

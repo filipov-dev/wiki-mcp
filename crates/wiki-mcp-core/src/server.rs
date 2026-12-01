@@ -51,7 +51,7 @@ use crate::error::ToolError;
 use crate::files::FilePolicy;
 use crate::jq::{FILTER_INPUT_LIMIT, JqFilter, JqRunner, take_jq, takes_jq};
 use crate::redact::{Redactions, redact_api_error, redact_message, redact_response};
-use crate::registry::{ToolKind, ToolRegistry, access_name};
+use crate::registry::{ToolKind, ToolRegistry, access_name, settings_change};
 use crate::request::build_request;
 use crate::response::{failure, response_text, success};
 use crate::upload::{StreamUploadError, UploadTarget, run_stream};
@@ -250,7 +250,7 @@ impl WikiServer {
     ) -> Result<CallToolResult, ErrorData> {
         let registry = self.registry();
         let Some(tool) = registry.get(name) else {
-            // Известный, но выключенный инструмент: агенту объясняем, какой флаг нужен.
+            // Известный, но выключенный инструмент: агенту объясняем, что его включает.
             return match registry.unavailable_reason(name) {
                 Some(reason) => Ok(failure(&ToolError::new(reason))),
                 None => Err(ErrorData::invalid_params(
@@ -765,38 +765,24 @@ pub fn server_instructions(
     registry: &ToolRegistry,
     files: &FilePolicy,
 ) -> String {
+    let change = settings_change(options.local_machine);
     let access = match options.max_access {
-        AccessLevel::Read if options.local_machine => {
+        AccessLevel::Read => format!(
             "This server is read-only: only tools that read data are available. Tools that \
-             create or change data (pages, comments, grids, attachments) are enabled when the \
-             user allows `write` access for the server's profile, and tools that delete data or \
-             change access rights with `destructive` access (the user does it with `wiki-mcp \
-             ui`, then restarts the server). If a task needs them, ask the user instead of \
+             create or change data (pages, comments, grids, attachments) need `write` access, \
+             and tools that delete data or change access rights need `destructive` access: only \
+             the user can allow it {change}. If a task needs them, ask the user instead of \
              looking for workarounds."
-        }
-        AccessLevel::Read => {
-            "This server is read-only: only tools that read data are available. Tools that \
-             create or change data (pages, comments, grids, attachments) are enabled when the \
-             user starts the server with --allow-write, and tools that delete data or change \
-             access rights with --allow-destructive. If a task needs them, ask the user \
-             instead of looking for workarounds."
-        }
-        AccessLevel::Write if options.local_machine => {
+        ),
+        AccessLevel::Write => format!(
             "This server can read, create and change data, but not delete it or change access \
-             rights: those tools need `destructive` access for the server's profile \
-             (`wiki-mcp ui`). Confirm changes with the user when they were not explicitly \
-             requested."
-        }
-        AccessLevel::Write => {
-            "This server can read, create and change data, but not delete it or change access \
-             rights: those tools need the user to start the server with --allow-destructive. \
-             Confirm changes with the user when they were not explicitly requested."
-        }
-        AccessLevel::Destructive => {
-            "This server can read, change and delete data and change access rights to pages. \
-             Deleting is irreversible: confirm with the user before calling destructive tools \
-             unless they explicitly asked for it."
-        }
+             rights: those tools need `destructive` access, which only the user can allow \
+             {change}. Confirm changes with the user when they were not explicitly requested."
+        ),
+        AccessLevel::Destructive => "This server can read, change and delete data and change \
+             access rights to pages. Deleting is irreversible: confirm with the user before \
+             calling destructive tools unless they explicitly asked for it."
+            .to_owned(),
     };
     let token = if options.local_machine {
         format!(
@@ -834,8 +820,7 @@ pub fn server_instructions(
              `save_to` of the `download_attachment*` tools and of `api_request`) take a path \
              (absolute, or relative to the server's working directory) inside the allowed \
              directories: {roots}. Other paths and symbolic links leading outside are rejected; \
-             the user can allow more directories for the server's profile (`allow_path`, \
-             `wiki-mcp ui`). Downloads never overwrite existing \
+             the user can allow more directories {change}. Downloads never overwrite existing \
              files. To attach a local file to a page, call `{upload}` with the page `idx` and \
              the file path: it creates the upload session, uploads the parts, finishes the \
              session and attaches the file in one call, and aborts the session if a step \
@@ -905,7 +890,7 @@ pub fn server_instructions(
     } else {
         format!(
             "Enabled toolsets: {}; tools of other toolsets (and above the access level) are not \
-             registered, and calling them explains which flag enables them.",
+             registered, and calling them explains what enables them.",
             enabled.join(", ")
         )
     };
@@ -969,7 +954,7 @@ pub fn server_instructions(
          status once.\n\
          - Finding operations: `api_search` searches all Wiki API operations and the \
          composite tools by words in English or Russian (names, summaries, paths), including \
-         tools not enabled here, and tells which flag enables them. Use it when no listed \
+         tools not enabled here, and tells what enables them. Use it when no listed \
          tool fits. `api_request` calls any API path (`/v1/...`) within the server's access \
          level; toolsets do not limit it. Prefer the dedicated tool when it is registered: it \
          validates arguments and documents the schema.\n\
@@ -1031,6 +1016,10 @@ mod tests {
             "{read}"
         );
         assert!(read.contains("allowed directories: none"), "{read}");
+        assert!(
+            read.contains("can allow it for the server's profile (`wiki-mcp ui`)"),
+            "{read}"
+        );
         assert!(read.contains("`create_upload_session`"), "{read}");
         assert!(read.contains("call `upload_attachment`"), "{read}");
         assert!(read.contains("Call `wait_for_operation`"), "{read}");
@@ -1078,12 +1067,16 @@ mod tests {
             profile: Some("codex".into()),
             ..ServerOptions::default()
         });
-        for absent in ["auth login", "--allow-path", "allowed directories"] {
+        for absent in ["auth login", "wiki-mcp ui", "allowed directories"] {
             assert!(!text.contains(absent), "{absent}: {text}");
         }
         assert!(text.contains("HTTP mode"), "{text}");
         assert!(text.contains("`Authorization`"), "{text}");
         assert!(!text.contains("`upload_attachment`"), "{text}");
+        assert!(
+            text.contains("in the HTTP config file of the server"),
+            "{text}"
+        );
     }
 
     #[test]

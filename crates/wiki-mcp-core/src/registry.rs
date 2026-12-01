@@ -3,7 +3,7 @@
 //! Строится при запуске из `wiki_api::spec::operations()` с учётом [`ServerOptions`]:
 //! инструменты выше `max_access` и вне включённых наборов не регистрируются, поэтому не видны
 //! в `tools/list` и не вызываются. Для незарегистрированных, но известных инструментов
-//! [`ToolRegistry::unavailable_reason`] объясняет, какой флаг их включает.
+//! [`ToolRegistry::unavailable_reason`] объясняет, что их включает.
 //!
 //! Без [`ServerOptions::local_machine`] (HTTP-режим) не регистрируются операции с локальными
 //! файлами: сырое тело из файла (загрузка части файла) и двоичный ответ (скачивание вложений).
@@ -354,14 +354,14 @@ impl ToolRegistry {
                 "tool `{name}` is not available on this server: it reads or writes a local file, \
                  and this server runs on another machine (HTTP mode) and cannot access the \
                  agent's files. To attach a file from your machine, use `{upload}` (it needs \
-                 --allow-write); to download one, ask the user to do it in Wiki, or to use a \
+                 `write` access); to download one, ask the user to do it in Wiki, or to use a \
                  local (stdio) `wiki-mcp serve`",
                 upload = crate::CREATE_UPLOAD_URL_TOOL,
             ));
         }
         if self.local_files && remote_only {
             return Some(format!(
-                "tool `{name}` is available only on a remote server (`wiki-mcp serve --http`); \
+                "tool `{name}` is available only on a remote server (HTTP mode); \
                  this server runs on the agent's machine and reads local files itself: attach \
                  a file with `{upload}`",
                 upload = crate::UPLOAD_ATTACHMENT_TOOL,
@@ -377,22 +377,23 @@ impl ToolRegistry {
             ));
         }
         if !self.toolset_enabled(toolset) {
+            let alternative = match request {
+                Some(request) => {
+                    format!(", or call the same operation with `api_request` ({request})")
+                }
+                None => String::new(),
+            };
             if self.dynamic {
-                let alternative = match request {
-                    Some(request) => {
-                        format!(", or call the same operation with `api_request` ({request})")
-                    }
-                    None => String::new(),
-                };
                 return Some(format!(
                     "tool `{name}` belongs to toolset `{toolset}`, which is not enabled: call \
                      `{ENABLE_TOOLSET_TOOL}` with `toolset: \"{toolset}\"` first{alternative}"
                 ));
             }
             return Some(format!(
-                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled; ask the user \
-                 to add it to --toolsets (enabled: {})",
-                self.toolsets.join(", ")
+                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled (enabled: \
+                 {}): ask the user to enable it {}{alternative}",
+                self.toolsets.join(", "),
+                settings_change(self.local_files),
             ));
         }
         None
@@ -535,42 +536,39 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Флаг сервера, который включает уровень доступа `access` в HTTP-режиме: там уровень
-/// задаёт оператор флагами `serve --http`.
-pub fn access_flag(access: AccessLevel) -> &'static str {
-    match access {
-        AccessLevel::Read => "no extra flag",
-        AccessLevel::Write => "--allow-write",
-        AccessLevel::Destructive => "--allow-destructive",
+/// Где настройки сервера: у локального (`local_machine`) — в профиле, его меняет
+/// `wiki-mcp ui`, в HTTP-режиме — в файле настроек сервера.
+pub fn settings_place(local_machine: bool) -> &'static str {
+    if local_machine {
+        "for the server's profile (`wiki-mcp ui`)"
+    } else {
+        "in the HTTP config file of the server"
     }
+}
+
+/// Где пользователь меняет настройку и что перезапускает; фраза продолжает «allow …».
+pub fn settings_change(local_machine: bool) -> String {
+    format!(
+        "{} and restart the {}",
+        settings_place(local_machine),
+        if local_machine {
+            "MCP client"
+        } else {
+            "server"
+        }
+    )
 }
 
 /// Что пользователь делает, чтобы включить уровень `access`; фраза продолжает «Ask the user
-/// to …». У локального сервера (`local_machine`) права — настройка профиля: флаги запуска их
-/// только сужают, а на macOS повышение ещё и одобряется Touch ID. В HTTP-режиме уровень
-/// задают флаги `serve --http`.
+/// to …».
 pub fn access_hint(access: AccessLevel, local_machine: bool) -> String {
     match access {
         AccessLevel::Read => "keep the read-only access".to_owned(),
-        level if local_machine => format!(
-            "allow `{}` access for the server's profile with `wiki-mcp ui` and restart the \
-             server",
-            access_name(level)
+        level => format!(
+            "allow `{}` access {}",
+            access_name(level),
+            settings_change(local_machine)
         ),
-        level => format!("restart the server with {}", access_flag(level)),
-    }
-}
-
-/// Короткое название недостающего уровня для `enable_with` в `api_search`: у локального
-/// сервера — права профиля, в HTTP-режиме — флаг.
-pub fn access_requirement(access: AccessLevel, local_machine: bool) -> String {
-    if local_machine {
-        format!(
-            "`{}` access for the server's profile (`wiki-mcp ui`)",
-            access_name(access)
-        )
-    } else {
-        access_flag(access).to_owned()
     }
 }
 
@@ -770,19 +768,19 @@ mod tests {
         assert!(err.contains("unknown toolset `Таблицы`"), "{err}");
     }
 
-    /// stdio-сервер отправляет к правам профиля, HTTP-сервер — к флагам оператора.
+    /// stdio-сервер отправляет к профилю, HTTP-сервер — к своему файлу настроек.
     #[test]
     fn access_hints_depend_on_the_transport() {
-        let local = access_hint(AccessLevel::Write, true);
-        assert!(local.contains("`wiki-mcp ui`"), "{local}");
-        assert!(!local.contains("--allow-write"), "{local}");
-        let http = access_hint(AccessLevel::Destructive, false);
-        assert_eq!(http, "restart the server with --allow-destructive");
         assert_eq!(
-            access_requirement(AccessLevel::Write, false),
-            "--allow-write"
+            access_hint(AccessLevel::Write, true),
+            "allow `write` access for the server's profile (`wiki-mcp ui`) and restart the MCP \
+             client"
         );
-        assert!(access_requirement(AccessLevel::Write, true).contains("profile"));
+        assert_eq!(
+            access_hint(AccessLevel::Destructive, false),
+            "allow `destructive` access in the HTTP config file of the server and restart the \
+             server"
+        );
         assert_eq!(
             access_hint(AccessLevel::Read, false),
             "keep the read-only access"
@@ -809,7 +807,23 @@ mod tests {
             .unavailable_reason("create_page_access")
             .unwrap();
         assert!(reason.contains("toolset `access`"), "{reason}");
-        assert!(reason.contains("--toolsets"), "{reason}");
+        assert!(reason.contains("wiki-mcp ui"), "{reason}");
+        assert!(
+            reason.contains("`api_request` (POST /v1/pages/"),
+            "{reason}"
+        );
+
+        // HTTP-режим: настройки — в файле сервера.
+        let remote = ToolRegistry::new(&ServerOptions {
+            local_machine: false,
+            ..options(AccessLevel::Read, None)
+        })
+        .unwrap();
+        for name in ["create_page", "list_spaces"] {
+            let reason = remote.unavailable_reason(name).unwrap();
+            assert!(reason.contains("in the HTTP config file"), "{reason}");
+            assert!(!reason.contains("wiki-mcp ui"), "{reason}");
+        }
     }
 
     #[test]
@@ -934,7 +948,7 @@ mod tests {
         let reason = local
             .unavailable_reason(crate::CREATE_UPLOAD_URL_TOOL)
             .unwrap();
-        assert!(reason.contains("serve --http"), "{reason}");
+        assert!(reason.contains("HTTP mode"), "{reason}");
         assert!(reason.contains(UPLOAD_ATTACHMENT_TOOL), "{reason}");
         for tool in remote.iter() {
             let description = tool.tool.description.as_deref().unwrap_or_default();

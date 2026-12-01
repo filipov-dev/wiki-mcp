@@ -1,7 +1,7 @@
 //! Инструмент `api_request`: запрос к произвольному пути Wiki API.
 //!
 //! Это запасной выход для операций, которых нет среди сгенерированных инструментов или
-//! которые отключены наборами (`--toolsets` его не ограничивают). Границы безопасности
+//! которые отключены наборами (на него они не действуют). Границы безопасности
 //! те же, что у остальных инструментов:
 //!
 //! - путь только относительный, `/v1/…`, и проходит `validate_relative_path`; query
@@ -117,13 +117,9 @@ pub fn api_request_tool(max_access: AccessLevel, local_files: bool) -> Tool {
              read-only operations such as POST /v1/search); others are refused with the access \
              level the user would need."
         }
-        AccessLevel::Write if local_files => {
-            "This server allows reading and changing data; deleting and changing access rights \
-             need `destructive` access for the server's profile."
-        }
         AccessLevel::Write => {
             "This server allows reading and changing data; deleting and changing access rights \
-             need --allow-destructive."
+             need `destructive` access."
         }
         AccessLevel::Destructive => {
             "This server allows reading, changing and deleting data; confirm destructive \
@@ -656,7 +652,7 @@ mod tests {
         assert!(message.contains("returns a file"), "{message}");
         assert!(message.contains("`download_attachment`"), "{message}");
         assert!(message.contains("pass `save_to`"), "{message}");
-        // Уровень доступа проверяется раньше: отказ называет флаг.
+        // Уровень доступа проверяется раньше: отказ называет уровень.
         let message = err(
             json!({"method": "PUT", "path": "/v1/upload_sessions/s1/upload_part"}),
             AccessLevel::Read,

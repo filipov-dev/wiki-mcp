@@ -16,9 +16,9 @@
 //! - [`error`] — ошибки вызова с текстом для агента;
 //! - [`jq`] — фильтр ответа в стиле jq (аргумент `jq`);
 //! - [`custom_tools`] — пользовательские инструменты из `tools.toml`;
-//! - [`toolsets`] — наборы инструментов (`--toolsets`) и наборы по умолчанию;
-//! - [`dynamic_toolsets`] — `list_toolsets`, `enable_toolset`, `disable_toolset` (режим
-//!   `--dynamic-toolsets`).
+//! - [`toolsets`] — наборы инструментов и наборы по умолчанию;
+//! - [`dynamic_toolsets`] — `list_toolsets`, `enable_toolset`, `disable_toolset`
+//!   (наборы по запросу).
 //!
 //! Транспорт (stdio, позже HTTP) подключается в бинарнике `wiki-mcp`. Ядро о транспорте знает
 //! две вещи, обе в настройках: работает ли сервер на машине агента
@@ -108,30 +108,5 @@ impl Default for ServerOptions {
             local_machine: true,
             profile: None,
         }
-    }
-}
-
-/// Уровень доступа по флагам `--allow-write` и `--allow-destructive`: удаление подразумевает
-/// запись. Единое правило для `serve`, статуса и профилей.
-pub fn access_from_flags(allow_write: bool, allow_destructive: bool) -> AccessLevel {
-    if allow_destructive {
-        AccessLevel::Destructive
-    } else if allow_write {
-        AccessLevel::Write
-    } else {
-        AccessLevel::Read
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn destructive_implies_write() {
-        assert_eq!(access_from_flags(false, false), AccessLevel::Read);
-        assert_eq!(access_from_flags(true, false), AccessLevel::Write);
-        assert_eq!(access_from_flags(false, true), AccessLevel::Destructive);
-        assert_eq!(access_from_flags(true, true), AccessLevel::Destructive);
     }
 }

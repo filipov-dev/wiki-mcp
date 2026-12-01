@@ -6,7 +6,7 @@
 | --- | --- |
 | `crates/wiki-api` | Спецификация Wiki API (`spec/`), генератор таблицы операций (`build.rs`, `build/`), исполнитель HTTP-запросов, хранилище токенов. |
 | `crates/wiki-mcp-core` | MCP-инструменты: реестр, уровни доступа, наборы, составные инструменты (`upload_attachment`, `wait_for_operation`), `api_request`, `api_search`, вырезание учётных данных, политика файлов. Не зависит от транспорта. |
-| `crates/wiki-mcp` | Бинарник: CLI (`serve`, `connect`, `auth`), профили и транспорты stdio и HTTP (`src/cli/serve/http_server.rs`). |
+| `crates/wiki-mcp` | Бинарник: CLI (`serve`, `connect`, `auth`, `call`, `ui`, `tools`), профили и транспорты stdio и HTTP (`src/cli/serve/http_server.rs`). |
 
 ## Сборка и проверки
 

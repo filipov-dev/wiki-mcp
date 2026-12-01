@@ -5,17 +5,18 @@
 //!
 //! В файле профилей нет токенов, ключей и других секретов: только тип токена и источник
 //! IAM-токенов, организация, `ClientID` OAuth-приложения пользователя (он не секретный), путь
-//! к `yc` и имя его профиля, права профиля (уровень доступа и каталоги `allow_path`) и наборы
-//! инструментов. Путь к файлу ключа сервисного аккаунта не сохраняется.
+//! к `yc` и имя его профиля, настройки сервера ([`ProfileConfig`]). Путь к файлу ключа
+//! сервисного аккаунта не сохраняется.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use mcp_kit::ProfileAccess;
+use mcp_kit::settings::{Limits, ProfileConfig};
+use mcp_kit::{AccessLevel, ProfileAccess};
 use serde::{Deserialize, Serialize};
-use wiki_api::auth::{AuthError, KeyringStore, TokenStore};
+use wiki_api::auth::{AuthError, TokenStore};
 use wiki_api::iam::{IamSource, KeyExchange, YcCommand};
 use wiki_api::{ApiToken, OrgKind, Organization};
 
@@ -108,7 +109,9 @@ impl IamSourceKind {
     }
 }
 
-/// Настройки профиля. Токена здесь нет.
+/// Профиль: данные учётной записи и настройки сервера ([`ProfileSettings::config`], их
+/// меняет только `wiki-mcp ui`). Токена здесь нет. Новые поля не записываются, пока не
+/// заданы: файл остаётся читаемым прежними версиями.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfileSettings {
@@ -130,16 +133,33 @@ pub struct ProfileSettings {
     /// IAM через `yc`: имя профиля `yc` (`yc --profile`); без него — активный профиль `yc`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yc_profile: Option<String>,
-    /// Разрешены операции записи. Права профиля: флаги `serve` их только сужают.
+    /// Разрешены операции записи. На macOS права действуют после одобрения владельцем
+    /// ([`mcp_kit::approval`]).
     pub allow_write: bool,
     /// Разрешены удаляющие операции (подразумевают запись).
     pub allow_destructive: bool,
-    /// Дополнительные каталоги для локальных файлов инструментов (`serve --allow-path`
-    /// только сужает их). Абсолютные пути.
+    /// Дополнительные каталоги для локальных файлов инструментов. Абсолютные пути.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_path: Vec<PathBuf>,
-    /// Включённые наборы инструментов (`serve --toolsets`); пустой список — набор по умолчанию.
+    /// Включённые наборы инструментов; пустой список — наборы по умолчанию (с
+    /// `dynamic_toolsets` — ни одного при запуске).
     pub toolsets: Vec<String>,
+    /// Наборы инструментов включаются агентом по запросу.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic_toolsets: bool,
+    /// Файлы пользовательских инструментов, кроме `tools.toml` рядом с `profiles.toml`.
+    /// Абсолютные пути.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools_file: Vec<PathBuf>,
+    /// Таймаут одного запроса к API, секунды.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// Предел ответа, который получает агент, байт.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
+    /// Уровень или фильтр логов в stderr.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
     /// Организация Wiki: тип определяет заголовок (`X-Org-Id` или `X-Cloud-Org-Id`).
     /// Таблица `[profiles.<имя>.org]` с полями `type` и `id`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,30 +167,42 @@ pub struct ProfileSettings {
 }
 
 impl ProfileSettings {
-    /// Действующее разрешение на запись: удаление подразумевает запись.
-    pub fn writes_allowed(&self) -> bool {
-        self.allow_write || self.allow_destructive
+    /// Настройки сервера.
+    pub fn config(&self) -> ProfileConfig {
+        ProfileConfig {
+            access: ProfileAccess::new(
+                AccessLevel::from_flags(self.allow_write, self.allow_destructive),
+                self.allow_path.clone(),
+            ),
+            toolsets: self.toolsets.clone(),
+            dynamic_toolsets: self.dynamic_toolsets,
+            tools_file: self.tools_file.clone(),
+            limits: Limits {
+                timeout: self.timeout,
+                max_response_bytes: self.max_response_bytes,
+                log_level: self.log_level.clone(),
+            },
+        }
     }
 
-    /// Приводит флаги доступа к действующему уровню: `allow_destructive` включает `allow_write`.
-    pub fn normalized(mut self) -> Self {
-        self.allow_write = self.writes_allowed();
+    /// Записывает настройки сервера; данные учётной записи не меняются.
+    pub fn set_config(&mut self, config: &ProfileConfig) {
+        (self.allow_write, self.allow_destructive) = config.access.level.to_flags();
+        self.allow_path = config.access.allow_path.clone();
+        self.toolsets = config.toolsets.clone();
+        self.dynamic_toolsets = config.dynamic_toolsets;
+        self.tools_file = config.tools_file.clone();
+        self.timeout = config.limits.timeout;
+        self.max_response_bytes = config.limits.max_response_bytes;
+        self.log_level = config.limits.log_level.clone();
+    }
+
+    /// Настройки для `call` и `ui`, где включать наборы по запросу некому: наборы —
+    /// [`ProfileConfig::console_toolsets`].
+    pub fn for_console(mut self) -> Self {
+        self.toolsets = self.config().console_toolsets();
+        self.dynamic_toolsets = false;
         self
-    }
-
-    /// Права профиля: уровень доступа и каталоги. Флаги `serve` их только сужают, на macOS
-    /// они ещё и сверяются с одобренными (см. [`mcp_kit::approval`]).
-    pub fn access(&self) -> ProfileAccess {
-        ProfileAccess::new(
-            mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive),
-            self.allow_path.clone(),
-        )
-    }
-
-    /// Записывает права в настройки.
-    pub fn set_access(&mut self, access: &ProfileAccess) {
-        (self.allow_write, self.allow_destructive) = access.level.to_flags();
-        self.allow_path = access.allow_path.clone();
     }
 
     /// Источник IAM-токенов, который получает токены сам (`yc` или ключ), если он задан.
@@ -280,14 +312,17 @@ impl ProfileRepo {
         Ok(self.load()?.profiles.remove(name))
     }
 
-    /// Создаёт или заменяет профиль. Флаги доступа сохраняются нормализованными
-    /// (см. [`ProfileSettings::normalized`]).
+    /// Настройки профиля; если его нет в файле — настройки по умолчанию.
+    pub fn get_or_default(&self, name: &str) -> anyhow::Result<ProfileSettings> {
+        validate_profile_name(name)?;
+        Ok(self.get(name)?.unwrap_or_default())
+    }
+
+    /// Создаёт или заменяет профиль.
     pub fn upsert(&self, name: &str, settings: ProfileSettings) -> anyhow::Result<()> {
         validate_profile_name(name)?;
         let mut document = self.load()?;
-        document
-            .profiles
-            .insert(name.to_owned(), settings.normalized());
+        document.profiles.insert(name.to_owned(), settings);
         self.save(&document)
     }
 
@@ -348,38 +383,20 @@ pub enum ProfileAuth {
     Iam(IamSource),
 }
 
-/// Профиль, готовый к работе: настройки, организация и источник токена.
-#[derive(Debug, Clone)]
-pub struct Profile {
-    pub settings: ProfileSettings,
-    pub org: Organization,
-    pub auth: ProfileAuth,
-}
-
-/// Загружает профиль: настройки из `profiles.toml` и токен из системного хранилища (или
-/// источник IAM-токенов: команду `yc`, ключ сервисного аккаунта из хранилища).
+/// Учётная запись профиля `name`: организация и токен из системного хранилища (или
+/// источник IAM-токенов: команда `yc`, ключ сервисного аккаунта из хранилища).
 ///
 /// Отсутствие токена или организации — понятная пользователю ошибка с подсказкой, как их
 /// сохранить.
-// `serve` загружает профиль через `load_profile_with` с явным хранилищем.
-#[allow(dead_code)]
-pub fn load_profile(name: &str) -> anyhow::Result<Profile> {
-    load_profile_with(&ProfileRepo::open_default()?, &KeyringStore, name)
-}
-
-/// То же, что [`load_profile`], с явными файлом профилей и хранилищем токенов.
-pub fn load_profile_with(
-    repo: &ProfileRepo,
-    store: &dyn TokenStore,
+pub fn load_account(
     name: &str,
-) -> anyhow::Result<Profile> {
-    validate_profile_name(name)?;
-    let settings = repo.get(name)?.unwrap_or_default();
+    settings: &ProfileSettings,
+    store: &dyn TokenStore,
+) -> anyhow::Result<(Organization, ProfileAuth)> {
     if settings.token_type != TokenType::Iam && settings.iam_source.refreshes() {
         bail!(
-            "profile `{name}` in {} has `iam_source` but its `token_type` is not `iam`; fix it \
-             with `wiki-mcp auth login --profile {name}`",
-            repo.path().display()
+            "profile `{name}` has `iam_source` but its `token_type` is not `iam`; fix it with \
+             `wiki-mcp auth login --profile {name}`"
         );
     }
     if let Some(source) = settings.refreshing_source() {
@@ -409,11 +426,7 @@ pub fn load_profile_with(
                 IamSource::ServiceAccountKey(KeyExchange::new(key)?)
             }
         };
-        return Ok(Profile {
-            settings,
-            org,
-            auth: ProfileAuth::Iam(source),
-        });
+        return Ok((org, ProfileAuth::Iam(source)));
     }
     let token = match store.get(name) {
         Ok(token) => token,
@@ -430,11 +443,7 @@ pub fn load_profile_with(
              `--cloud-org-id <ID>` (Yandex Cloud)"
         );
     };
-    Ok(Profile {
-        settings,
-        org,
-        auth: ProfileAuth::Stored(token),
-    })
+    Ok((org, ProfileAuth::Stored(token)))
 }
 
 #[cfg(test)]
@@ -456,7 +465,56 @@ mod tests {
             allow_destructive: false,
             allow_path: vec![],
             toolsets: vec!["pages".into(), "attachments".into()],
+            dynamic_toolsets: false,
+            tools_file: vec![],
+            timeout: None,
+            max_response_bytes: None,
+            log_level: None,
             org: Some(Organization::new(OrgKind::Cloud, "test-org").unwrap()),
+        }
+    }
+
+    #[test]
+    fn config_round_trip_keeps_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let mut settings = sample();
+        assert_eq!(settings.config().access.level, AccessLevel::Write);
+        let config = ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Destructive, vec![dir.path().join("files")]),
+            toolsets: vec!["grids".into()],
+            dynamic_toolsets: true,
+            tools_file: vec![dir.path().join("team.toml")],
+            limits: Limits {
+                timeout: Some(30),
+                max_response_bytes: Some(1024),
+                log_level: Some("wiki_api=debug".into()),
+            },
+        };
+        settings.set_config(&config);
+        assert_eq!(settings.config(), config);
+        repo.upsert("work", settings.clone()).unwrap();
+        let loaded = repo.get("work").unwrap().unwrap();
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.config(), config);
+        assert_eq!(loaded.client_id, sample().client_id);
+        assert_eq!(loaded.org, sample().org);
+
+        settings.set_config(&ProfileConfig::default());
+        assert_eq!(settings.config(), ProfileConfig::default());
+        assert_eq!(settings.client, sample().client);
+        repo.upsert("work", settings).unwrap();
+        // Незаданные поля не записываются: файл прочитает и прежняя версия.
+        let text = fs::read_to_string(repo.path()).unwrap();
+        for key in [
+            "allow_path",
+            "dynamic_toolsets",
+            "tools_file",
+            "timeout",
+            "max_response_bytes",
+            "log_level",
+        ] {
+            assert!(!text.contains(key), "{key}: {text}");
         }
     }
 
@@ -500,33 +558,6 @@ mod tests {
     }
 
     #[test]
-    fn access_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        let mut settings = sample();
-        assert_eq!(settings.access().level, mcp_kit::AccessLevel::Write);
-        let root = dir.path().join("files");
-        settings.set_access(&ProfileAccess::new(
-            mcp_kit::AccessLevel::Destructive,
-            vec![root.clone()],
-        ));
-        assert!(settings.allow_write && settings.allow_destructive);
-        repo.upsert("work", settings.clone()).unwrap();
-        let text = fs::read_to_string(repo.path()).unwrap();
-        assert!(text.contains("allow_path = ["), "{text}");
-        let loaded = repo.get("work").unwrap().unwrap();
-        assert_eq!(loaded.access().allow_path, vec![root]);
-        assert_eq!(loaded, settings);
-        settings.set_access(&ProfileAccess::read_only());
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        assert!(settings.allow_path.is_empty());
-        // Без каталогов поле не записывается: файлы прежних версий не меняются.
-        repo.upsert("work", settings).unwrap();
-        let text = fs::read_to_string(repo.path()).unwrap();
-        assert!(!text.contains("allow_path"), "{text}");
-    }
-
-    #[test]
     fn parses_hand_written_file() {
         let dir = tempfile::tempdir().unwrap();
         let repo = ProfileRepo::in_dir(dir.path());
@@ -538,7 +569,13 @@ mod tests {
         let ci = repo.get("ci").unwrap().unwrap();
         assert!(ci.allow_write);
         assert!(!ci.allow_destructive);
-        assert!(ci.toolsets.is_empty());
+        assert_eq!(
+            ci.config(),
+            ProfileConfig {
+                access: ProfileAccess::new(AccessLevel::Write, vec![]),
+                ..ProfileConfig::default()
+            }
+        );
         assert_eq!(ci.client_id, None);
         // Без `token_type` — OAuth-токен.
         assert_eq!(ci.token_type, TokenType::OAuth);
@@ -556,18 +593,13 @@ mod tests {
         let repo = ProfileRepo::in_dir(dir.path());
         // Файл, написанный вручную: удаление без записи.
         fs::write(repo.path(), "[profiles.old]\nallow_destructive = true\n").unwrap();
-        let old = repo.get("old").unwrap().unwrap();
+        let mut old = repo.get("old").unwrap().unwrap();
         assert!(!old.allow_write);
-        assert!(old.writes_allowed());
-
-        let settings = ProfileSettings {
-            allow_destructive: true,
-            ..ProfileSettings::default()
-        };
-        repo.upsert("new", settings).unwrap();
-        let saved = repo.get("new").unwrap().unwrap();
-        assert!(saved.allow_write);
-        assert!(saved.allow_destructive);
+        let config = old.config();
+        assert_eq!(config.access.level, AccessLevel::Destructive);
+        // Сохранённый через `ui` профиль записывает оба поля.
+        old.set_config(&config);
+        assert!(old.allow_write && old.allow_destructive);
     }
 
     #[test]
@@ -596,27 +628,22 @@ mod tests {
     }
 
     #[test]
-    fn load_profile_requires_token_and_org() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
+    fn account_requires_token_and_org() {
         let store = MemoryStore::new();
-        repo.upsert("codex", sample()).unwrap();
-
-        let err = load_profile_with(&repo, &store, "codex").unwrap_err();
+        let err = load_account("codex", &sample(), &store).unwrap_err();
         assert!(
             err.to_string().contains("auth login --profile codex"),
             "{err}"
         );
 
         store.set("codex", &ApiToken::new("t")).unwrap();
-        let profile = load_profile_with(&repo, &store, "codex").unwrap();
-        assert_eq!(profile.settings, sample());
-        assert_eq!(profile.org.header(), ("X-Cloud-Org-Id", "test-org"));
-        assert!(matches!(&profile.auth, ProfileAuth::Stored(token) if token.expose() == "t"));
+        let (org, auth) = load_account("codex", &sample(), &store).unwrap();
+        assert_eq!(org.header(), ("X-Cloud-Org-Id", "test-org"));
+        assert!(matches!(&auth, ProfileAuth::Stored(token) if token.expose() == "t"));
 
         // Токен без организации — ошибка с подсказкой.
         store.set("bare", &ApiToken::new("t2")).unwrap();
-        let err = load_profile_with(&repo, &store, "bare").unwrap_err();
+        let err = load_account("bare", &ProfileSettings::default(), &store).unwrap_err();
         assert!(err.to_string().contains("--cloud-org-id"), "{err}");
         assert!(!err.to_string().contains("t2"));
     }
@@ -637,8 +664,9 @@ mod tests {
 
         let store = MemoryStore::new();
         store.set("codex", &ApiToken::new("t")).unwrap();
-        let profile = load_profile_with(&repo, &store, "codex").unwrap();
-        assert!(matches!(profile.auth, ProfileAuth::Stored(_)));
+        let codex = repo.get_or_default("codex").unwrap();
+        let (_, auth) = load_account("codex", &codex, &store).unwrap();
+        assert!(matches!(auth, ProfileAuth::Stored(_)));
     }
 
     #[test]
@@ -661,9 +689,9 @@ mod tests {
         assert_eq!(repo.get("fed").unwrap(), Some(yc.clone()));
 
         // Токен в хранилище не нужен и не читается.
-        let profile = load_profile_with(&repo, &store, "fed").unwrap();
-        let ProfileAuth::Iam(IamSource::Yc(command)) = &profile.auth else {
-            panic!("ожидался yc: {:?}", profile.auth);
+        let (_, auth) = load_account("fed", &yc, &store).unwrap();
+        let ProfileAuth::Iam(IamSource::Yc(command)) = &auth else {
+            panic!("ожидался yc: {auth:?}");
         };
         assert_eq!(command.profile(), Some("work"));
         assert_eq!(command.program(), dir.path().join("yc"));
@@ -673,29 +701,27 @@ mod tests {
             org: Some(Organization::new(OrgKind::Yandex360, "1").unwrap()),
             ..yc.clone()
         };
-        repo.upsert("fed", wrong).unwrap();
-        let err = load_profile_with(&repo, &store, "fed").unwrap_err();
+        let err = load_account("fed", &wrong, &store).unwrap_err();
         assert!(err.to_string().contains("--cloud-org-id"), "{err}");
 
         let relative = ProfileSettings {
             yc_path: Some(PathBuf::from("relative/yc")),
             ..yc.clone()
         };
-        repo.upsert("fed", relative).unwrap();
-        let err = load_profile_with(&repo, &store, "fed").unwrap_err();
+        let err = load_account("fed", &relative, &store).unwrap_err();
         assert!(format!("{err:#}").contains("absolute"), "{err:#}");
 
         // Ключ сервисного аккаунта — из хранилища; без ключа — подсказка.
         let mut sa = yc.clone();
         sa.use_iam_source(IamSourceKind::ServiceAccountKey);
         assert_eq!(sa.yc_profile, None);
-        repo.upsert("robot", sa).unwrap();
-        let err = load_profile_with(&repo, &store, "robot").unwrap_err();
+        let err = load_account("robot", &sa, &store).unwrap_err();
         assert!(err.to_string().contains("--service-account-key"), "{err}");
 
         // `iam_source` без `token_type = "iam"` — ошибка.
         fs::write(repo.path(), "[profiles.x]\niam_source = \"yc\"\n").unwrap();
-        let err = load_profile_with(&repo, &store, "x").unwrap_err();
+        let broken = repo.get_or_default("x").unwrap();
+        let err = load_account("x", &broken, &store).unwrap_err();
         assert!(err.to_string().contains("token_type"), "{err}");
         fs::write(repo.path(), "[profiles.x]\niam_source = \"password\"\n").unwrap();
         assert!(repo.get("x").is_err());

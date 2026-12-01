@@ -112,11 +112,11 @@ pub struct ParamDef {
 /// Набор инструментов — тег спецификации из верхнеуровневого `tags`.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolsetDef {
-    /// Короткое английское имя для `--toolsets`, например `pages`; оно же тег операций.
+    /// Короткое английское имя набора, например `pages`; оно же тег операций.
     pub slug: &'static str,
     /// Описание набора из спецификации.
     pub description: &'static str,
-    /// Включён ли набор, если `--toolsets` не задан (`x-default-enabled`).
+    /// Включён ли набор, если не выбран ни один (`x-default-enabled`).
     pub default_enabled: bool,
 }
 

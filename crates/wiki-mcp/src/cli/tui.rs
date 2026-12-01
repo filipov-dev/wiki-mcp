@@ -1,27 +1,30 @@
 //! `wiki-mcp ui` — TUI профилей ([`mcp_kit::tui`]): профили и их настройки, права и
-//! одобрение на macOS, регистрации в Claude Code и Codex, проверка токена в Wiki и
+//! одобрение на macOS, регистрации в Claude Code и Codex, пользователь токена в Wiki и
 //! инструменты с вызовом.
 //!
-//! Здесь только сервисная часть ([`WikiAdapter`]): чтение и запись `profiles.toml`,
-//! состояние токена (без самого токена), организация и источник IAM-токенов, пользователь
-//! токена по `GET /v1/users/me`, сборка сервера и повторная регистрация без флагов доступа.
-//! Сервер для инструментов собирается так же, как `serve` через stdio без флагов: права
-//! профиля, урезанные до одобренных.
+//! Настройки сервера через stdio меняются только здесь. В этом модуле — сервисная часть
+//! ([`WikiAdapter`]): чтение и запись `profiles.toml`, проверка настроек как при запуске
+//! ([`local_options`]), состояние токена (без самого токена), организация и источник
+//! IAM-токенов, пользователь токена по `GET /v1/users/me`, сборка сервера и повторная
+//! регистрация. Сервер для инструментов собирается так же, как `serve` через stdio, с
+//! наборами [`ProfileConfig::console_toolsets`].
 
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
-use mcp_kit::ProfileAccess;
 use mcp_kit::approval::{self, ApprovalStore};
 use mcp_kit::call::Session;
 use mcp_kit::registrations::{self, Registration, ServerIdentity};
+use mcp_kit::removed;
+use mcp_kit::settings::{ProfileConfig, SettingsSpec, ToolsetChoice};
 use mcp_kit::tui::{self, Field, ProfileView, ServiceAdapter};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 use wiki_api::auth::{KEYRING_SERVICE, KeyringStore, TokenStore, service_account_key_account};
+use wiki_mcp_core::available_toolsets;
 
-use crate::cli::serve::{ServeArgs, Setup};
+use crate::cli::serve::{Setup, local_options};
 use crate::clients::claude::{self, SystemRunner};
 use crate::clients::{EXE_STEM, Scope, ServerSpec, codex};
 use crate::profiles::{DEFAULT_PROFILE, IamSourceKind, ProfileRepo, ProfileSettings};
@@ -29,21 +32,24 @@ use crate::ui::CaptureUi;
 use crate::verify::{ME_PATH, current_user};
 
 const UI_HELP: &str = "\
-Shows the profiles in profiles.toml with their settings and the state of the token (never the \
-token), the access of each profile and whether it is approved, where the server is registered \
-in Claude Code and Codex and whether those registrations agree with the profile, the \
-organization, the source of IAM tokens and the user of the token in Wiki, and the tools the \
-profile gives the agent.
+Tabs of the selected profile:
+  1 Profile   the account, the state of the token (never the token), the access and whether
+              it is approved
+  2 Settings  access, directories for local files, toolsets, custom tools files, request
+              timeout, response limit and logs of the server
+  3 Clients   where the server is registered in Claude Code and Codex, and what is wrong there
+  4 Account   the organization, the source of the token and the user of the token in Wiki
+  5 Tools     the tools the profile gives the agent
 
-The access (read, write or destructive, and the extra directories for local files) is changed \
-here: r, w and d set the level, a adds a directory, x removes one, s saves. On macOS, saving \
-more access than was approved asks for Touch ID or the macOS password; access that is not \
-approved does not take effect. f registers the selected entry again without access flags. \
-Press ? for the keys.";
+Settings: the right arrow moves to the rows, Enter or Space changes a row, x removes or resets \
+it, r, w and d set the access level, a adds a directory, t adds a custom tools file, * turns on \
+all toolsets and 0 the default ones, u undoes the changes, s saves them. The settings take \
+effect after the MCP client restarts. On macOS, saving more access than was approved asks for \
+Touch ID or the macOS password; access that is not approved does not take effect.
 
-/// `serve` не читает профиль из переменной окружения: пустое имя не совпадёт ни с одной
-/// переменной записи клиента, и профиль регистрации — `--profile`, иначе `default`.
-const NO_PROFILE_ENV: &str = "";
+Clients: f registers the selected entry again as `wiki-mcp serve --profile <profile>`.
+
+The HTTP server is not shown here: its settings are in the file of `serve --http-config`.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = UI_HELP)]
@@ -75,20 +81,24 @@ pub struct WikiAdapter<'a> {
 }
 
 impl WikiAdapter<'_> {
-    /// Сервер с правами профиля без флагов (как `serve` без флагов), со всеми наборами.
-    fn setup(&self, profile: &str) -> anyhow::Result<Setup> {
-        let args = ServeArgs {
-            toolsets: vec![wiki_mcp_core::ALL_TOOLSETS.to_owned()],
-            ..ServeArgs::for_profile(Some(profile.to_owned()))
-        };
-        let mut setup = Setup::load(&args, self.tokens, &self.repo, self.approvals)?;
-        setup.options.dynamic_toolsets = false;
-        Ok(setup)
+    fn settings_of(&self, profile: &str) -> Result<ProfileSettings, String> {
+        self.repo
+            .get_or_default(profile)
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    /// Сервер как у `serve`, но с наборами для консоли.
+    fn setup(&self, profile: &str) -> Result<Setup, String> {
+        let settings = self.settings_of(profile)?.for_console();
+        Setup::load(profile, &settings, &self.repo, self.tokens, self.approvals)
+            .map_err(|err| format!("{err:#}"))
     }
 
     async fn session(&self, profile: &str) -> Result<Session, String> {
-        let setup = self.setup(profile).map_err(|err| format!("{err:#}"))?;
-        let server = setup.server().map_err(|err| format!("{err:#}"))?;
+        let server = self
+            .setup(profile)?
+            .server()
+            .map_err(|err| format!("{err:#}"))?;
         Session::start(server).await.map_err(|err| err.to_string())
     }
 
@@ -126,11 +136,6 @@ impl WikiAdapter<'_> {
     }
 
     fn profile_fields(&self, name: &str, settings: &ProfileSettings) -> Vec<Field> {
-        let toolsets = if settings.toolsets.is_empty() {
-            "default".to_owned()
-        } else {
-            settings.toolsets.join(",")
-        };
         vec![
             Field::new("Token", self.token_source(name, settings)),
             Field::new(
@@ -149,7 +154,6 @@ impl WikiAdapter<'_> {
                     .as_deref()
                     .map_or_else(|| "-".to_owned(), |id| format!("ClientID {id}")),
             ),
-            Field::new("Toolsets", toolsets),
             Field::new(
                 "Connected to",
                 settings.client.clone().unwrap_or_else(|| "-".into()),
@@ -171,7 +175,8 @@ impl ServiceAdapter for WikiAdapter<'_> {
         ServerIdentity {
             exe_stem: EXE_STEM,
             default_profile: DEFAULT_PROFILE,
-            profile_env: NO_PROFILE_ENV,
+            // `serve` не берёт профиль из окружения: такой переменной нет.
+            profile_env: "",
         }
     }
 
@@ -181,30 +186,43 @@ impl ServiceAdapter for WikiAdapter<'_> {
             .iter()
             .map(|(name, settings)| ProfileView {
                 name: name.clone(),
-                access: settings.access(),
+                config: settings.config(),
                 fields: self.profile_fields(name, settings),
             })
             .collect())
     }
 
-    fn save_access(&self, profile: &str, access: &ProfileAccess) -> Result<(), String> {
-        let mut settings = self
-            .repo
-            .get(profile)
-            .map_err(|err| format!("{err:#}"))?
-            .unwrap_or_default();
-        settings.set_access(access);
+    fn settings(&self) -> SettingsSpec {
+        SettingsSpec {
+            toolsets: available_toolsets()
+                .into_iter()
+                .map(|toolset| ToolsetChoice {
+                    slug: toolset.slug.to_owned(),
+                    description: toolset.description.to_owned(),
+                    default: toolset.default,
+                })
+                .collect(),
+            dynamic_toolsets: true,
+            grants: Vec::new(),
+        }
+    }
+
+    fn check_config(&self, config: &ProfileConfig) -> Result<(), String> {
+        local_options(config, &self.repo)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    fn save_config(&self, profile: &str, config: &ProfileConfig) -> Result<(), String> {
+        let mut settings = self.settings_of(profile)?;
+        settings.set_config(config);
         self.repo
             .upsert(profile, settings)
             .map_err(|err| format!("{err:#}"))
     }
 
     async fn check_account(&self, profile: &str) -> Result<Vec<Field>, String> {
-        let settings = self
-            .repo
-            .get(profile)
-            .map_err(|err| format!("{err:#}"))?
-            .unwrap_or_default();
+        let settings = self.settings_of(profile)?;
         let mut fields = vec![
             Field::new("Organization", organization(&settings)),
             Field::new("Token", self.token_source(profile, &settings)),
@@ -310,64 +328,56 @@ fn object(value: Value) -> JsonObject {
     }
 }
 
-/// Аргументы `serve` без флагов доступа: права — настройка профиля. Остальные флаги
-/// регистрации (`--toolsets`, `--dynamic-toolsets`, `--tools-file`, таймауты) остаются.
-fn without_access_flags(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--allow-write" | "--allow-destructive" => {}
-            "--allow-path" => {
-                iter.next();
-            }
-            other
-                if other.starts_with("--allow-path=")
-                    || other.starts_with("--allow-write=")
-                    || other.starts_with("--allow-destructive=") => {}
-            _ => out.push(arg.clone()),
-        }
-    }
-    out
-}
-
-/// Регистрирует запись заново: те же аргументы `serve`, но без флагов доступа. Запись
-/// проекта (Claude Code) — только из каталога проекта.
+/// Регистрирует запись заново: `serve --profile <профиль>` и путь к текущему бинарнику; имя,
+/// область и окружение остаются. Если так записать нельзя, ошибка говорит, что сделать
+/// руками. Удалённые флаги записи перечисляются: профиль мог не содержать этих настроек.
 fn reregister(
     registration: &Registration,
     exe: &Path,
     codex_home: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<String, String> {
-    let serve = &registration.serve;
-    if serve.subcommand.as_deref() != Some("serve") {
+    let name = &registration.name;
+    if !registration.is_stdio_serve() {
         return Err(format!(
-            "`{}` does not run `wiki-mcp serve`; register it with `wiki-mcp connect`",
-            registration.name
+            "`{name}` does not run `wiki-mcp serve` over stdio; change it by hand"
         ));
     }
-    let mut spec = ServerSpec::new(
-        &registration.name,
-        exe,
-        &serve.profile,
-        &ProfileSettings::default(),
-    )
-    .map_err(|err| format!("{err:#}"))?;
-    spec.args = without_access_flags(&registration.args);
+    // Аргументы новой записи — [`Registration::repaired_args`].
+    let spec = ServerSpec::new(name, exe, &registration.serve.profile)
+        .map_err(|err| format!("{err:#}"))?;
+    let removed = if registration.serve.removed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". Removed options: {}. Check them on tab 2 (Settings): the profile may not have \
+             these settings",
+            removed::describe(&registration.serve.removed)
+        )
+    };
+    let by_hand = |reason: &str| {
+        format!(
+            "`{name}` {reason}; change its command there by hand to `{}`{removed}",
+            spec.display()
+        )
+    };
+
     let mut ui = CaptureUi::default();
     let done = match registration.client {
         registrations::Client::ClaudeCode => {
             let scope = match &registration.scope {
                 registrations::Scope::User => Scope::User,
                 registrations::Scope::Project(dir) if Some(dir.as_path()) == cwd => Scope::Project,
-                other => {
-                    return Err(format!(
-                        "`{}` is registered for {other}; run `wiki-mcp connect claude-code \
-                         --scope project --name {} --profile {}` in that project",
-                        registration.name, registration.name, serve.profile
-                    ));
-                }
+                other => return Err(by_hand(&format!("is registered for {other}"))),
             };
+            // `claude mcp` заменяет запись целиком, а значения переменных программа не читает
+            // и в аргументы не передаёт.
+            if !registration.env_names.is_empty() {
+                return Err(by_hand(&format!(
+                    "has environment variables ({}) that a new registration would lose",
+                    registration.env_names.join(", ")
+                )));
+            }
             claude::register(&mut SystemRunner, &mut ui, scope, &spec, true)
         }
         registrations::Client::Codex => {
@@ -384,16 +394,16 @@ fn reregister(
             .unwrap_or_else(|| "not changed".into()));
     }
     Ok(format!(
-        "{} now runs `{}` as `{}`; restart the client to pick it up",
+        "{} now runs `{}` as `{name}`; restart the client to pick it up{removed}",
         registration.client.display_name(),
         spec.display(),
-        spec.name
     ))
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use mcp_kit::settings::Limits;
+    use mcp_kit::{AccessLevel, ProfileAccess};
     use wiki_api::auth::MemoryStore;
     use wiki_api::{ApiToken, OrgKind, Organization};
     use wiremock::matchers::{header, method, path};
@@ -422,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn shows_profiles_without_the_token_and_saves_access() {
+    fn shows_profiles_without_the_token_and_saves_settings() {
         let dir = tempfile::tempdir().unwrap();
         let tokens = MemoryStore::new();
         tokens.set("work", &ApiToken::new("ui-test-token")).unwrap();
@@ -443,7 +453,7 @@ mod tests {
         let profiles = adapter.load_profiles().unwrap();
         assert_eq!(profiles.len(), 3);
         let work = profiles.iter().find(|p| p.name == "work").unwrap();
-        assert_eq!(work.access.level, mcp_kit::AccessLevel::Write);
+        assert_eq!(work.config.access.level, AccessLevel::Write);
         let text = format!("{:?}", work.fields);
         assert!(
             text.contains("OAuth token stored in the system keychain"),
@@ -463,19 +473,90 @@ mod tests {
             "{text}"
         );
 
-        let root = dir.path().join("files");
-        adapter
-            .save_access(
-                "work",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Destructive, vec![root.clone()]),
-            )
-            .unwrap();
+        let config = ProfileConfig {
+            access: ProfileAccess::new(
+                AccessLevel::Destructive,
+                vec![dir.path().canonicalize().unwrap()],
+            ),
+            toolsets: vec!["grids".into()],
+            dynamic_toolsets: true,
+            tools_file: vec![dir.path().join("team.toml")],
+            limits: Limits {
+                timeout: Some(5),
+                max_response_bytes: Some(1000),
+                log_level: Some("debug".into()),
+            },
+        };
+        adapter.save_config("work", &config).unwrap();
         let saved = adapter.repo.get("work").unwrap().unwrap();
-        assert!(saved.allow_destructive);
-        assert_eq!(saved.allow_path, vec![root]);
-        // Остальные настройки профиля не тронуты.
+        assert_eq!(saved.config(), config);
+        // Учётная запись профиля не тронута.
         assert_eq!(saved.client_id, work_settings().client_id);
         assert_eq!(saved.org, work_settings().org);
+    }
+
+    /// Проверка до сохранения та же, что при запуске, и не требует ни профиля, ни токена.
+    #[test]
+    fn settings_are_checked_like_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let tokens = MemoryStore::new();
+        let adapter = adapter(&root, &tokens);
+        let tool = |name: &str| {
+            format!("[[tools]]\nname = \"{name}\"\ndescription = \"d\"\noperation = \"get_page\"\n")
+        };
+        let team = root.join("team.toml");
+        std::fs::write(&team, tool("team_page")).unwrap();
+        let config = ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Write, vec![root.clone()]),
+            toolsets: vec!["all".into()],
+            tools_file: vec![team.clone()],
+            ..ProfileConfig::default()
+        };
+        adapter.check_config(&config).unwrap();
+
+        let error = |config: &ProfileConfig| adapter.check_config(config).unwrap_err();
+        let err = error(&ProfileConfig {
+            toolsets: vec!["repos".into()],
+            ..config.clone()
+        });
+        assert!(err.contains("unknown toolset `repos`"), "{err}");
+        let err = error(&ProfileConfig {
+            limits: Limits {
+                log_level: Some("wiki=loud".into()),
+                ..Limits::default()
+            },
+            ..config.clone()
+        });
+        assert!(err.contains("`log_level`"), "{err}");
+        error(&ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Read, vec![root.join("missing")]),
+            ..config.clone()
+        });
+        // Имена проверяются вместе с `tools.toml` пользователя.
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("config/tools.toml"), tool("team_page")).unwrap();
+        let err = error(&config);
+        assert!(err.contains("defined more than once"), "{err}");
+        std::fs::remove_file(&team).unwrap();
+        let err = error(&config);
+        assert!(err.contains("cannot read"), "{err}");
+    }
+
+    #[test]
+    fn settings_offer_every_toolset() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = MemoryStore::new();
+        let spec = adapter(dir.path(), &tokens).settings();
+        assert_eq!(spec.toolsets.len(), wiki_api::spec::toolsets().len());
+        let defaults: Vec<&str> = spec
+            .toolsets
+            .iter()
+            .filter(|toolset| toolset.default)
+            .map(|toolset| toolset.slug.as_str())
+            .collect();
+        assert_eq!(defaults, wiki_mcp_core::default_toolsets());
+        assert!(spec.dynamic_toolsets && spec.grants.is_empty());
     }
 
     #[tokio::test]
@@ -501,7 +582,7 @@ mod tests {
         // Сервер адаптера ходит в настоящий Wiki API, поэтому в тесте вызов идёт через
         // такую же сессию с адресом wiremock.
         let mut setup = adapter.setup("work").unwrap();
-        setup.config.base_url = api.uri().parse().unwrap();
+        setup.client.base_url = api.uri().parse().unwrap();
         let session = Session::start(setup.server().unwrap()).await.unwrap();
         let result = session
             .call(
@@ -557,96 +638,98 @@ mod tests {
     }
 
     #[test]
-    fn access_flags_are_dropped_and_other_flags_kept() {
-        let args: Vec<String> = [
+    fn reregisters_codex_with_the_profile_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let args = [
             "serve",
             "--profile",
             "work",
             "--allow-write",
-            "--allow-path",
-            "/srv/a",
-            "--allow-path=/srv/b",
-            "--allow-destructive",
             "--toolsets",
-            "pages,grids",
-            "--dynamic-toolsets",
-            "--timeout",
-            "90",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-        assert_eq!(
-            without_access_flags(&args),
-            [
-                "serve",
-                "--profile",
-                "work",
-                "--toolsets",
-                "pages,grids",
-                "--dynamic-toolsets",
-                "--timeout",
-                "90"
-            ]
-        );
-    }
-
-    #[test]
-    fn reregisters_codex_without_access_flags() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("codex");
-        std::fs::create_dir_all(&home).unwrap();
+            "pages",
+        ];
         std::fs::write(
             codex::config_path(&home),
             format!(
-                "[mcp_servers.wiki]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", \"--profile\", \"work\", \"--allow-write\", \"--allow-destructive\", \"--toolsets\", \"pages\"]\n"
+                "[mcp_servers.wiki]\ncommand = {TEST_EXE:?}\nargs = {args:?}\n\
+                 tool_timeout_sec = 30\n\n[mcp_servers.wiki.env]\nRUST_LOG = \"info\"\n"
             ),
         )
         .unwrap();
+        let mut reg = registration(
+            registrations::Client::Codex,
+            registrations::Scope::User,
+            &args,
+        );
+        reg.env_names = vec!["RUST_LOG".into()];
+        let message = reregister(&reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
+        assert!(message.contains("Codex now runs"), "{message}");
+        assert!(
+            message.contains("Removed options: `--allow-write`, `--toolsets pages`"),
+            "{message}"
+        );
+        assert!(message.contains("tab 2 (Settings)"), "{message}");
+        let text = std::fs::read_to_string(codex::config_path(&home)).unwrap();
+        assert!(
+            text.contains(&format!("args = {:?}\n", reg.repaired_args())),
+            "{text}"
+        );
+        // Остальное в записи осталось.
+        assert!(text.contains("tool_timeout_sec = 30"), "{text}");
+        assert!(text.contains("RUST_LOG = \"info\""), "{text}");
+
         let reg = registration(
             registrations::Client::Codex,
             registrations::Scope::User,
-            &[
-                "serve",
-                "--profile",
-                "work",
-                "--allow-write",
-                "--allow-destructive",
-                "--toolsets",
-                "pages",
-            ],
+            &["serve", "--profile", "work"],
         );
-        assert!(reg.serve.has_access_flags());
         let message = reregister(&reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
-        assert!(message.contains("Codex now runs"), "{message}");
-        let config = std::fs::read_to_string(codex::config_path(&home)).unwrap();
-        assert!(!config.contains("--allow"), "{config}");
-        assert!(
-            config.contains(r#"args = ["serve", "--profile", "work", "--toolsets", "pages"]"#),
-            "{config}"
-        );
+        assert!(!message.contains("Removed options"), "{message}");
     }
 
+    /// Записи, которые программа не меняет: инструкция с новой командой.
     #[test]
-    fn project_registration_elsewhere_and_other_commands_are_explained() {
-        let (here, elsewhere) = if cfg!(windows) {
-            (r"C:\here", r"C:\elsewhere")
+    fn other_registrations_are_changed_by_hand() {
+        let here = Path::new(if cfg!(windows) { r"C:\here" } else { "/here" });
+        let elsewhere = if cfg!(windows) {
+            r"C:\elsewhere"
         } else {
-            ("/here", "/elsewhere")
+            "/elsewhere"
         };
+        let claude = |scope| {
+            registration(
+                registrations::Client::ClaudeCode,
+                scope,
+                &["serve", "--profile", "work", "--allow-write"],
+            )
+        };
+        let mut with_env = claude(registrations::Scope::User);
+        with_env.env_names = vec!["RUST_LOG".into()];
+        for (reg, reason) in [
+            (
+                claude(registrations::Scope::Project(elsewhere.into())),
+                elsewhere,
+            ),
+            (claude(registrations::Scope::Local(here.into())), "local"),
+            (with_env, "RUST_LOG"),
+        ] {
+            let err = reregister(&reg, Path::new(TEST_EXE), None, Some(here)).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert!(err.contains("serve --profile work`"), "{err}");
+            assert!(err.contains("Removed options: `--allow-write`"), "{err}");
+            assert!(err.contains("tab 2 (Settings)"), "{err}");
+        }
+
         let reg = registration(
-            registrations::Client::ClaudeCode,
-            registrations::Scope::Project(PathBuf::from(elsewhere)),
-            &["serve", "--profile", "work"],
+            registrations::Client::Codex,
+            registrations::Scope::User,
+            &["serve", "--http", "--allow-write"],
         );
-        let err = reregister(&reg, Path::new(TEST_EXE), None, Some(Path::new(here))).unwrap_err();
-        assert!(err.contains("--scope project"), "{err}");
-        let reg = registration(
-            registrations::Client::ClaudeCode,
-            registrations::Scope::Local(PathBuf::from(here)),
-            &["serve", "--profile", "work"],
-        );
-        assert!(reregister(&reg, Path::new(TEST_EXE), None, Some(Path::new(here))).is_err());
+        let err = reregister(&reg, Path::new(TEST_EXE), None, None).unwrap_err();
+        assert!(err.contains("by hand"), "{err}");
+
         let reg = registration(
             registrations::Client::Codex,
             registrations::Scope::User,

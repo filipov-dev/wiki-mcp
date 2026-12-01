@@ -9,16 +9,24 @@
 //! настройки `yc`, а ключ сервисного аккаунта читается из файла и сохраняется только в
 //! системном хранилище (путь к файлу не сохраняется). Проверка получает токен из источника и
 //! сразу его забывает.
+//!
+//! Настройки сервера здесь не меняются (только в `ui`), `auth status` их показывает.
 
 use std::path::PathBuf;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use clap::{Args, Subcommand};
-use wiki_api::Organization;
+use mcp_kit::approval::{self, ApprovalState, ApprovalStore};
+use mcp_kit::settings::ProfileConfig;
 use wiki_api::auth::service_account_key_account;
 use wiki_api::auth::{AuthError, KEYRING_SERVICE, KeyringStore, TokenStore};
 use wiki_api::iam::{IamSource, KeyExchange};
+use wiki_api::{AccessLevel, Organization};
+use wiki_mcp_core::{ToolRegistry, access_name, default_toolsets};
 
+use crate::cli::serve::{DEFAULT_LOG_LEVEL, api_level, local_options};
+use crate::cli::tools::user_tools_file;
+use crate::clients::EXE_STEM;
 use crate::login::{
     apply_yc_flags, check_iam, check_new_token, org_from_flags, resolve_iam_org, resolve_org,
     save_service_account_key, save_token, service_account_key, validate_token,
@@ -29,7 +37,7 @@ use crate::profiles::{
     validate_profile_name,
 };
 use crate::ui::{TerminalUi, Ui};
-use crate::verify::{ApiVerifier, TokenVerifier};
+use crate::verify::{ApiVerifier, CurrentUser, TokenVerifier};
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
@@ -46,9 +54,12 @@ pub enum AuthCommand {
     /// the system keychain (the file path is not saved). No token is stored: tokens are
     /// renewed before they expire and kept in memory only.
     Login(LoginArgs),
-    /// Show the profile, its organization and the Wiki user of the stored token.
+    /// Show the profile: its token type and source, organization, the Wiki user of the
+    /// token, and the settings the server will run with (access and its approval, toolsets,
+    /// custom tools, directories, limits).
     ///
-    /// The token value is never printed.
+    /// Shows what would stop the server from starting. The token value is never printed. The
+    /// settings are changed with `wiki-mcp ui`.
     Status(StatusArgs),
     /// Remove the stored token and service account key of the profile from the system
     /// keychain.
@@ -170,7 +181,8 @@ pub struct LogoutArgs {
     /// Profile name.
     #[arg(long, default_value = DEFAULT_PROFILE)]
     pub profile: String,
-    /// Also remove the profile settings from profiles.toml.
+    /// Also remove the profile with its settings from profiles.toml, and the approval of its
+    /// access on this Mac.
     #[arg(long)]
     pub forget: bool,
 }
@@ -186,9 +198,22 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<()> {
         }
         AuthCommand::Status(args) => {
             let verifier = (!args.skip_check).then(ApiVerifier::default);
-            status(&store, &repo, verifier.as_ref(), &mut ui, &args.profile).await
+            let approvals = approval::platform_store(EXE_STEM);
+            status(
+                &store,
+                &repo,
+                approvals.as_deref(),
+                verifier.as_ref(),
+                &mut ui,
+                &args.profile,
+            )
+            .await
         }
-        AuthCommand::Logout(args) => logout(&store, &repo, &mut ui, &args.profile, args.forget),
+        AuthCommand::Logout(args) if args.forget => {
+            let approvals = approval::platform_store(EXE_STEM);
+            forget(&store, &repo, approvals.as_deref(), &mut ui, &args.profile)
+        }
+        AuthCommand::Logout(args) => logout(&store, &repo, &mut ui, &args.profile),
     }
 }
 
@@ -366,101 +391,250 @@ fn source_name(source: IamSourceKind) -> &'static str {
     }
 }
 
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
-}
-
 pub async fn status<V: TokenVerifier>(
     store: &dyn TokenStore,
     repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
     verifier: Option<&V>,
     ui: &mut dyn Ui,
     profile: &str,
 ) -> anyhow::Result<()> {
     validate_profile_name(profile)?;
-    let settings = repo.get(profile)?;
-    let org = settings.as_ref().and_then(|settings| settings.org.clone());
-    let token_type = settings
-        .as_ref()
-        .map_or_else(TokenType::default, |settings| settings.token_type);
-    let source = settings
-        .as_ref()
-        .and_then(ProfileSettings::refreshing_source);
+    let saved = repo.get(profile)?;
+    let is_saved = saved.is_some();
+    let settings = saved.unwrap_or_default();
 
     ui.say(&format!("Profile:   {profile}"));
-    let (user, wiki_org) = match source {
-        None => status_stored(store, verifier, ui, profile, token_type, org.as_ref()).await?,
-        Some(source) => {
-            let settings = settings.clone().unwrap_or_default();
-            status_iam(
-                store,
-                verifier,
-                ui,
-                profile,
-                &settings,
-                source,
-                org.as_ref(),
-            )
-            .await
-        }
+    let source = settings.refreshing_source();
+    let account = match source {
+        None => status_stored(store, verifier, ui, profile, &settings).await?,
+        Some(source) => status_iam(store, verifier, ui, profile, &settings, source).await,
     };
     ui.say(&format!(
         "Org:       {}",
-        org.as_ref()
+        settings
+            .org
+            .as_ref()
             .map_or_else(|| "not set".to_owned(), Organization::to_string)
     ));
-    ui.say(&format!("User:      {user}"));
-    ui.say(&format!("Wiki org:  {wiki_org}"));
-    match &settings {
-        Some(settings) => {
-            ui.say(&format!(
-                "Client ID: {}",
-                settings.client_id.as_deref().unwrap_or("-")
-            ));
-            ui.say(&format!(
-                "Client:    {}",
-                settings.client.as_deref().unwrap_or("-")
-            ));
-            // Действующий уровень, как у `serve`: удаление подразумевает запись.
-            ui.say(&format!("Write:     {}", yes_no(settings.writes_allowed())));
-            ui.say(&format!(
-                "Delete:    {}",
-                yes_no(settings.allow_destructive)
-            ));
-            let toolsets = if settings.toolsets.is_empty() {
-                "default".to_owned()
-            } else {
-                settings.toolsets.join(",")
-            };
-            ui.say(&format!("Toolsets:  {toolsets}"));
-        }
-        None => ui.say("Settings:  none (read-only defaults)"),
+    ui.say(&format!("User:      {}", account.user));
+    ui.say(&format!("Wiki org:  {}", account.wiki_org));
+    if is_saved {
+        ui.say(&format!(
+            "Client ID: {}",
+            settings.client_id.as_deref().unwrap_or("-")
+        ));
+        ui.say(&format!(
+            "Client:    {}",
+            settings.client.as_deref().unwrap_or("-")
+        ));
+    } else {
+        ui.say("Settings:  none (read-only defaults)");
     }
+    let checked = status_settings(repo, approvals, ui, profile, &settings.config());
     ui.say(&format!("Profiles:  {}", repo.path().display()));
+    if let Err(err) = checked {
+        ui.say(&format!(
+            "The server cannot start with the settings of the profile: {err:#}. Change them with \
+             `wiki-mcp ui`."
+        ));
+    }
+    if !account.ready {
+        ui.say(match source {
+            None if source_without_iam(&settings) => {
+                "The server cannot start: the profile has `iam_source` but its `token_type` is \
+                 not `iam`. Fix it with `wiki-mcp auth login`."
+            }
+            None => "The server cannot start until the profile has a token and an organization.",
+            Some(_) => {
+                "The server cannot start until the source of IAM tokens is valid and the \
+                 profile has a Yandex Cloud organization."
+            }
+        });
+    }
     Ok(())
 }
 
-/// Строки `Token` и `Type` профиля с сохранённым токеном; возвращает строки `User` и
-/// `Wiki org`.
+/// Настройки, с которыми запустится сервер: те же проверки, что при запуске. Ошибка — он не
+/// запустится.
+fn status_settings(
+    repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
+    ui: &mut dyn Ui,
+    profile: &str,
+    config: &ProfileConfig,
+) -> anyhow::Result<()> {
+    // Права не прочитать, только если неверны каталоги профиля: остальное показать можно.
+    let verified = approval::verify(approvals, profile, &config.access);
+    if let Ok(verified) = &verified {
+        let access = api_level(verified.effective.level);
+        ui.say(&format!(
+            "Access:    {} ({})",
+            access_name(access),
+            access_description(access)
+        ));
+        ui.say(&format!("Approval:  {}", approval_text(&verified.state)));
+        if let Some(warning) = verified.warning(EXE_STEM, profile) {
+            ui.say(&format!("Warning:   {warning}"));
+        }
+    }
+    // В динамическом режиме это наборы при запуске, остальные агент включает сам.
+    let toolsets = match (config.toolsets.is_empty(), config.dynamic_toolsets) {
+        (true, true) => "none".to_owned(),
+        (true, false) => format!("{} (default)", default_toolsets().join(",")),
+        (false, _) => config.toolsets.join(","),
+    };
+    ui.say(&format!("Toolsets:  {toolsets}"));
+    ui.say(&format!(
+        "Dynamic:   {}",
+        if config.dynamic_toolsets { "on" } else { "off" }
+    ));
+    let user_file = user_tools_file(repo);
+    ui.say(&format!(
+        "Tool file: {}{}",
+        user_file.display(),
+        if user_file.exists() {
+            ""
+        } else {
+            " (not found)"
+        }
+    ));
+    for path in &config.tools_file {
+        ui.say(&format!("Tool file: {}", path.display()));
+    }
+    ui.say(&format!(
+        "Limits:    timeout {} s, responses up to {} bytes",
+        config.limits.timeout_secs(),
+        config.limits.response_bytes()
+    ));
+    ui.say(&format!(
+        "Logs:      {}",
+        config
+            .limits
+            .log_level
+            .clone()
+            .unwrap_or_else(|| format!("RUST_LOG, otherwise {DEFAULT_LOG_LEVEL}"))
+    ));
+
+    let config = ProfileConfig {
+        access: verified?.effective,
+        ..config.clone()
+    };
+    let (options, files) = local_options(&config, repo)?;
+    let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
+    let registered = options
+        .custom_tools
+        .iter()
+        .filter(|tool| registry.get(&tool.name).is_some())
+        .count();
+    let enabled = registry.enabled_toolsets();
+    let disabled: Vec<&str> = wiki_api::spec::toolsets()
+        .iter()
+        .map(|toolset| toolset.slug)
+        .filter(|slug| !enabled.iter().any(|name| name == slug))
+        .collect();
+    if !disabled.is_empty() {
+        ui.say(&format!(
+            "Disabled:  {} ({})",
+            disabled.join(","),
+            if config.dynamic_toolsets {
+                "the agent enables them with enable_toolset"
+            } else {
+                "enable them in `wiki-mcp ui`"
+            }
+        ));
+    }
+    ui.say(&format!("Tools:     {}", registry.len()));
+    ui.say(&format!(
+        "Custom:    {} defined, {registered} registered",
+        options.custom_tools.len()
+    ));
+    ui.say(&format!("Files:     {}", files.describe_roots()));
+    Ok(())
+}
+
+fn approval_text(state: &ApprovalState) -> String {
+    match state {
+        ApprovalState::NotRequired => {
+            "not used on this platform (the token's permissions limit the access)".to_owned()
+        }
+        ApprovalState::ReadOnly => "not needed (read-only)".to_owned(),
+        ApprovalState::Approved => "approved on this Mac".to_owned(),
+        ApprovalState::Missing => "not approved on this Mac".to_owned(),
+        ApprovalState::Exceeds { approved } => {
+            format!("only `{}` is approved on this Mac", approved.summary())
+        }
+        ApprovalState::Unavailable(reason) => format!("cannot read the keychain: {reason}"),
+    }
+}
+
+fn access_description(access: AccessLevel) -> &'static str {
+    match access {
+        AccessLevel::Read => "read tools only",
+        AccessLevel::Write => "read and write tools, no delete",
+        AccessLevel::Destructive => "read, write and delete tools",
+    }
+}
+
+/// `iam_source` без `token_type = "iam"`: с таким профилем сервер не запускается
+/// ([`load_account`](crate::profiles::load_account)).
+fn source_without_iam(settings: &ProfileSettings) -> bool {
+    settings.token_type != TokenType::Iam && settings.iam_source.refreshes()
+}
+
+/// Учётная запись профиля для `auth status`.
+struct AccountStatus {
+    /// Строка `User`.
+    user: String,
+    /// Строка `Wiki org`: организация из ответа Wiki.
+    wiki_org: String,
+    /// Есть всё, без чего сервер не запустится: токен (или источник IAM-токенов) и
+    /// организация.
+    ready: bool,
+}
+
+impl AccountStatus {
+    fn new(user: impl Into<String>, ready: bool) -> Self {
+        Self {
+            user: user.into(),
+            wiki_org: "-".to_owned(),
+            ready,
+        }
+    }
+
+    /// Учётная запись готова, пользователь — по ответу Wiki на запрос `/v1/users/me`.
+    fn checked(user: anyhow::Result<CurrentUser>) -> Self {
+        match user {
+            Ok(user) => Self {
+                user: user.to_string(),
+                wiki_org: user.org.unwrap_or_else(|| "-".to_owned()),
+                ready: true,
+            },
+            Err(err) => Self::new(format!("check failed: {err:#}"), true),
+        }
+    }
+}
+
+/// Строки `Token` и `Type` профиля с сохранённым токеном.
 async fn status_stored<V: TokenVerifier>(
     store: &dyn TokenStore,
     verifier: Option<&V>,
     ui: &mut dyn Ui,
     profile: &str,
-    token_type: TokenType,
-    org: Option<&Organization>,
-) -> anyhow::Result<(String, String)> {
+    settings: &ProfileSettings,
+) -> anyhow::Result<AccountStatus> {
     let token = match store.get(profile) {
         Ok(token) => Some(token),
         Err(AuthError::NotFound { .. }) => None,
         Err(err) => return Err(err.into()),
     };
+    let token_type = settings.token_type;
     ui.say(&format!(
         "Token:     {}",
         if token.is_some() {
             format!("stored in the system keychain (service `{KEYRING_SERVICE}`)")
         } else {
-            "not found".to_owned()
+            format!("not found; store it with `wiki-mcp auth login --profile {profile}`")
         }
     ));
     ui.say(&format!(
@@ -468,24 +642,21 @@ async fn status_stored<V: TokenVerifier>(
         token_type.label(),
         token_type.auth_scheme()
     ));
-    // Пользователь и организация — по ответу Wiki на запрос `/v1/users/me`.
-    Ok(match (&token, org, verifier) {
-        (Some(token), Some(org), Some(verifier)) => {
-            match verifier.current_user(token, token_type, org).await {
-                Ok(user) => {
-                    let wiki_org = user.org.clone().unwrap_or_else(|| "-".to_owned());
-                    (user.to_string(), wiki_org)
-                }
-                Err(err) => (format!("check failed: {err:#}"), "-".to_owned()),
-            }
+    let (Some(token), Some(org)) = (&token, &settings.org) else {
+        return Ok(AccountStatus::new("-", false));
+    };
+    let mut account = match verifier {
+        Some(verifier) => {
+            AccountStatus::checked(verifier.current_user(token, token_type, org).await)
         }
-        (Some(_), Some(_), None) => ("not checked (--skip-check)".to_owned(), "-".to_owned()),
-        _ => ("-".to_owned(), "-".to_owned()),
-    })
+        None => AccountStatus::new("not checked (--skip-check)", true),
+    };
+    account.ready = !source_without_iam(settings);
+    Ok(account)
 }
 
-/// Строки `Token`, `Type` и `Source` профиля с IAM-токенами из источника; возвращает строки
-/// `User` и `Wiki org`. С проверкой токен получается из источника и сразу забывается.
+/// Строки `Token`, `Type` и `Source` профиля с IAM-токенами из источника. С проверкой токен
+/// получается из источника и сразу забывается.
 async fn status_iam<V: TokenVerifier>(
     store: &dyn TokenStore,
     verifier: Option<&V>,
@@ -493,8 +664,7 @@ async fn status_iam<V: TokenVerifier>(
     profile: &str,
     settings: &ProfileSettings,
     source: IamSourceKind,
-    org: Option<&Organization>,
-) -> (String, String) {
+) -> AccountStatus {
     ui.say("Token:     not stored; obtained when needed and kept in memory only");
     ui.say(&format!(
         "Type:      {} (Authorization: {})",
@@ -517,7 +687,6 @@ async fn status_iam<V: TokenVerifier>(
             Err(err) => Err(err.into()),
         },
     };
-    let none = || "-".to_owned();
     let iam = match iam {
         Ok(iam) => {
             ui.say(&format!("Source:    {}", iam.display()));
@@ -525,47 +694,45 @@ async fn status_iam<V: TokenVerifier>(
         }
         Err(err) => {
             ui.say(&format!("Source:    {} ({err:#})", source_name(source)));
-            return (none(), none());
+            return AccountStatus::new("-", false);
         }
     };
-    let Some(org) = org else {
-        return (none(), none());
+    let Some(org) = &settings.org else {
+        return AccountStatus::new("-", false);
     };
     if let Err(err) = check_iam_org(profile, org) {
-        return (format!("check failed: {err:#}"), none());
+        return AccountStatus::new(format!("check failed: {err:#}"), false);
     }
-    let Some(verifier) = verifier else {
-        return ("not checked (--skip-check)".to_owned(), none());
-    };
-    let iam = match iam {
-        IamSource::ServiceAccountKey(exchange) => match verifier.key_exchange(exchange) {
-            Ok(exchange) => IamSource::ServiceAccountKey(exchange),
-            Err(err) => return (format!("check failed: {err:#}"), none()),
-        },
-        other => other,
-    };
-    let issued = match iam.issue(std::time::SystemTime::now()).await {
-        Ok(issued) => issued,
-        Err(err) => return (format!("check failed: {err}"), none()),
-    };
-    match verifier
-        .current_user(&issued.token, TokenType::Iam, org)
-        .await
-    {
-        Ok(user) => {
-            let wiki_org = user.org.clone().unwrap_or_else(none);
-            (user.to_string(), wiki_org)
-        }
-        Err(err) => (format!("check failed: {err:#}"), none()),
+    match verifier {
+        Some(verifier) => AccountStatus::checked(iam_user(verifier, iam, org).await),
+        None => AccountStatus::new("not checked (--skip-check)", true),
     }
 }
 
+async fn iam_user<V: TokenVerifier>(
+    verifier: &V,
+    iam: IamSource,
+    org: &Organization,
+) -> anyhow::Result<CurrentUser> {
+    let iam = match iam {
+        IamSource::ServiceAccountKey(exchange) => {
+            IamSource::ServiceAccountKey(verifier.key_exchange(exchange)?)
+        }
+        other => other,
+    };
+    let issued = iam.issue(std::time::SystemTime::now()).await?;
+    verifier
+        .current_user(&issued.token, TokenType::Iam, org)
+        .await
+}
+
+/// `auth logout`: удаляет токен и ключ сервисного аккаунта. Профиль, его настройки и
+/// одобрение прав остаются.
 pub fn logout(
     store: &dyn TokenStore,
     repo: &ProfileRepo,
     ui: &mut dyn Ui,
     profile: &str,
-    forget: bool,
 ) -> anyhow::Result<()> {
     validate_profile_name(profile)?;
     let source = repo
@@ -607,24 +774,44 @@ pub fn logout(
              using it, remove the profile with --forget or the MCP server from the client."
         ));
     }
-    if forget {
-        if repo.remove(profile)? {
-            ui.say(&format!(
+    Ok(())
+}
+
+/// `auth logout --forget`: удаляет одобрение прав, токен и ключ
+/// сервисного аккаунта, затем профиль. После
+/// ошибки команду можно повторить (см. [`approval::forget`]).
+pub fn forget(
+    store: &dyn TokenStore,
+    repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
+    ui: &mut dyn Ui,
+    profile: &str,
+) -> anyhow::Result<()> {
+    validate_profile_name(profile)?;
+    approval::forget_with(approvals, profile, || {
+        logout(store, repo, ui, profile)?;
+        ui.say(&if repo.remove(profile)? {
+            format!(
                 "Profile `{profile}` removed from {}.",
                 repo.path().display()
-            ));
+            )
         } else {
-            ui.say(&format!("Profile `{profile}` has no saved settings."));
-        }
-    }
-    Ok(())
+            format!("Profile `{profile}` has no saved settings.")
+        });
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use mcp_kit::ProfileAccess;
+    use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
+    use mcp_kit::settings::Limits;
     use serde_json::json;
     use wiki_api::auth::MemoryStore;
+    use wiki_api::service_account::ServiceAccountKey;
     use wiki_api::{ApiToken, OrgKind};
+    use wiki_mcp_core::ServerOptions;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -664,11 +851,18 @@ mod tests {
     async fn login_status_logout() {
         let (_dir, repo, store) = setup();
         let mut ui = ScriptedUi::default();
-        status(&store, &repo, Some(&verifier()), &mut ui, "ci")
+        status(&store, &repo, None, Some(&verifier()), &mut ui, "ci")
             .await
             .unwrap();
         assert!(ui.text().contains("Token:     not found"), "{}", ui.text());
         assert!(ui.text().contains("Org:       not set"), "{}", ui.text());
+        assert!(
+            ui.text().contains(
+                "The server cannot start until the profile has a token and an organization."
+            ),
+            "{}",
+            ui.text()
+        );
 
         let mut ui = ScriptedUi {
             tokens: ["good-token".to_owned()].into(),
@@ -694,7 +888,7 @@ mod tests {
         assert!(!file.contains("good-token"), "{file}");
 
         let mut ui = ScriptedUi::default();
-        status(&store, &repo, Some(&verifier()), &mut ui, "ci")
+        status(&store, &repo, None, Some(&verifier()), &mut ui, "ci")
             .await
             .unwrap();
         let text = ui.text();
@@ -709,16 +903,20 @@ mod tests {
         );
         assert!(text.contains("User:      test-user"), "{text}");
         assert!(text.contains("Wiki org:  dir_id 12345"), "{text}");
-        assert!(text.contains("Write:     no"), "{text}");
+        assert!(
+            text.contains("Access:    read-only (read tools only)"),
+            "{text}"
+        );
+        assert!(!text.contains("cannot start"), "{text}");
         assert!(!text.contains("good-token"), "{text}");
 
         let mut ui = ScriptedUi::default();
-        logout(&store, &repo, &mut ui, "ci", false).unwrap();
+        logout(&store, &repo, &mut ui, "ci").unwrap();
         assert!(!store.contains("ci").unwrap());
         assert!(repo.get("ci").unwrap().is_some());
 
         // Повторный logout — не ошибка; --forget удаляет настройки.
-        logout(&store, &repo, &mut ui, "ci", true).unwrap();
+        forget(&store, &repo, None, &mut ui, "ci").unwrap();
         assert!(ui.text().contains("No token stored"));
         assert_eq!(repo.get("ci").unwrap(), None);
     }
@@ -762,13 +960,22 @@ mod tests {
     #[tokio::test]
     async fn token_stdin_keeps_settings_and_replaces_token() {
         let (_dir, repo, store) = setup();
-        let settings = ProfileSettings {
+        let mut settings = ProfileSettings {
             client_id: Some("abc123".into()),
-            allow_write: true,
-            toolsets: vec!["pages".into()],
             org: Some(Organization::new(OrgKind::Yandex360, "1").unwrap()),
             ..Default::default()
         };
+        settings.set_config(&ProfileConfig {
+            access: ProfileAccess::new(mcp_kit::AccessLevel::Write, vec!["/data".into()]),
+            toolsets: vec!["pages".into()],
+            dynamic_toolsets: true,
+            tools_file: vec!["/team.toml".into()],
+            limits: Limits {
+                timeout: Some(5),
+                max_response_bytes: Some(1000),
+                log_level: Some("debug".into()),
+            },
+        });
         repo.upsert("codex", settings.clone()).unwrap();
         store.set("codex", &ApiToken::new("old")).unwrap();
 
@@ -874,20 +1081,270 @@ mod tests {
         .unwrap();
         store.set("old", &ApiToken::new("stale-value")).unwrap();
         let mut ui = ScriptedUi::default();
-        status(&store, &repo, Some(&verifier()), &mut ui, "old")
+        status(&store, &repo, None, Some(&verifier()), &mut ui, "old")
             .await
             .unwrap();
         let text = ui.text();
         assert!(text.contains("User:      check failed"), "{text}");
-        assert!(text.contains("Write:     yes"), "{text}");
-        assert!(text.contains("Delete:    yes"), "{text}");
+        assert!(
+            text.contains("Access:    destructive (read, write and delete tools)"),
+            "{text}"
+        );
         assert!(!text.contains("stale-value"), "{text}");
 
         let mut ui = ScriptedUi::default();
-        status::<FakeVerifier>(&store, &repo, None, &mut ui, "old")
+        status::<FakeVerifier>(&store, &repo, None, None, &mut ui, "old")
             .await
             .unwrap();
         assert!(ui.text().contains("not checked (--skip-check)"));
+    }
+
+    /// Строки настроек `auth status` профиля `ci` (без токена).
+    async fn settings_text(
+        repo: &ProfileRepo,
+        approvals: Option<&dyn ApprovalStore>,
+        settings: &ProfileSettings,
+    ) -> String {
+        repo.upsert("ci", settings.clone()).unwrap();
+        let mut ui = ScriptedUi::default();
+        status::<FakeVerifier>(&MemoryStore::new(), repo, approvals, None, &mut ui, "ci")
+            .await
+            .unwrap();
+        ui.text()
+    }
+
+    const TOOLS_TOML: &str = r#"
+[[tools]]
+name = "my_page"
+description = "A page"
+operation = "get_page"
+
+[[tools]]
+name = "comment_page_42"
+description = "Comment on page 42"
+operation = "create_comment"
+args = { idx = 42 }
+"#;
+
+    #[tokio::test]
+    async fn status_shows_the_settings_of_the_server() {
+        let (dir, repo, _) = setup();
+        let root = dir.path().canonicalize().unwrap();
+        let text = settings_text(&repo, None, &ProfileSettings::default()).await;
+        for line in [
+            &format!("Toolsets:  {} (default)", default_toolsets().join(",")),
+            "Dynamic:   off",
+            "Limits:    timeout 60 s, responses up to 262144 bytes",
+            "Logs:      RUST_LOG, otherwise warn",
+            "Access:    read-only (read tools only)",
+            "Approval:  not used on this platform",
+            "tools.toml (not found)",
+            "Custom:    0 defined, 0 registered",
+            "Disabled:  access,extra (enable them in `wiki-mcp ui`)",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        let read = ToolRegistry::new(&ServerOptions::default()).unwrap().len();
+        assert!(text.contains(&format!("Tools:     {read}\n")), "{text}");
+        assert!(!text.contains("with the settings of the profile"), "{text}");
+
+        // Инструмент записи определён, но без права записи в профиле не зарегистрирован.
+        let team = dir.path().join("team.toml");
+        std::fs::write(&team, TOOLS_TOML).unwrap();
+        let mut saved = ProfileSettings {
+            allow_path: vec![root.clone()],
+            toolsets: vec!["grids".into()],
+            dynamic_toolsets: true,
+            tools_file: vec![team.clone()],
+            timeout: Some(5),
+            max_response_bytes: Some(1000),
+            log_level: Some("debug".into()),
+            ..Default::default()
+        };
+        let text = settings_text(&repo, None, &saved).await;
+        // На Windows canonicalize даёт verbatim-путь (`\\?\C:\…`), а в выводе он без префикса.
+        let shown = root.display().to_string();
+        let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+        for line in [
+            "Toolsets:  grids\n".to_owned(),
+            "Dynamic:   on".to_owned(),
+            "Limits:    timeout 5 s, responses up to 1000 bytes".to_owned(),
+            "Logs:      debug".to_owned(),
+            format!("Tool file: {}\n", team.display()),
+            "Custom:    2 defined, 1 registered".to_owned(),
+            shown.to_owned(),
+        ] {
+            assert!(text.contains(&line), "{line}: {text}");
+        }
+        saved.allow_write = true;
+        saved.toolsets.clear();
+        let text = settings_text(&repo, None, &saved).await;
+        assert!(text.contains("Toolsets:  none"), "{text}");
+        assert!(
+            text.contains("Custom:    2 defined, 2 registered"),
+            "{text}"
+        );
+    }
+
+    /// Показаны действующие права: записанные в профиле, но не одобренные, не действуют.
+    #[tokio::test]
+    async fn status_shows_the_approval() {
+        let (_dir, repo, _) = setup();
+        let saved = ProfileSettings {
+            allow_write: true,
+            allow_destructive: true,
+            ..Default::default()
+        };
+        let approvals = MemoryApprovals::default();
+        let text = settings_text(&repo, Some(&approvals), &saved).await;
+        assert!(text.contains("Access:    read-only (read tools"), "{text}");
+        assert!(text.contains("Approval:  not approved on"), "{text}");
+        assert!(text.contains("Warning:   profile `ci`"), "{text}");
+        assert!(text.contains("wiki-mcp ui"), "{text}");
+
+        let write = ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]);
+        approvals.save("ci", &write).unwrap();
+        let text = settings_text(&repo, Some(&approvals), &saved).await;
+        assert!(text.contains("Access:    write (read and"), "{text}");
+        assert!(
+            text.contains("Approval:  only `write` is approved on this Mac"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_shows_settings_that_stop_the_server() {
+        let (dir, repo, _) = setup();
+        let missing = dir.path().canonicalize().unwrap().join("missing");
+        for (settings, expected) in [
+            (
+                ProfileSettings {
+                    toolsets: vec!["repos".into()],
+                    ..Default::default()
+                },
+                "unknown toolset `repos`",
+            ),
+            (
+                ProfileSettings {
+                    tools_file: vec![missing.clone()],
+                    ..Default::default()
+                },
+                "cannot read the custom tools file",
+            ),
+            (
+                ProfileSettings {
+                    log_level: Some("wiki=loud".into()),
+                    ..Default::default()
+                },
+                "`log_level`",
+            ),
+            (
+                ProfileSettings {
+                    allow_path: vec!["relative".into()],
+                    ..Default::default()
+                },
+                "relative",
+            ),
+        ] {
+            let text = settings_text(&repo, None, &settings).await;
+            let problem = text
+                .lines()
+                .find(|line| line.contains("cannot start with the settings of the profile"))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(problem.contains(expected), "{problem}");
+            assert!(problem.contains("`wiki-mcp ui`"), "{problem}");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_of_iam_sources() {
+        // Токена в хранилище нет и он не нужен.
+        let (_dir, repo, _) = setup();
+        let mut yc = ProfileSettings {
+            yc_profile: Some("work".into()),
+            org: Some(Organization::new(OrgKind::Cloud, "cloud-org").unwrap()),
+            ..Default::default()
+        };
+        yc.use_iam_source(IamSourceKind::Yc);
+        let text = settings_text(&repo, None, &yc).await;
+        assert!(text.contains("Token:     not stored"), "{text}");
+        assert!(text.contains("X-Cloud-Org-Id"), "{text}");
+        assert!(!text.contains("cannot start"), "{text}");
+
+        // С организацией Yandex 360 и без ключа сервер не запустится.
+        let wrong_org = ProfileSettings {
+            org: Some(Organization::new(OrgKind::Yandex360, "1").unwrap()),
+            ..yc.clone()
+        };
+        let text = settings_text(&repo, None, &wrong_org).await;
+        assert!(text.contains("only with a Yandex Cloud"), "{text}");
+        assert!(text.contains("until the source of IAM tokens"), "{text}");
+        let mut no_key = yc.clone();
+        no_key.use_iam_source(IamSourceKind::ServiceAccountKey);
+        let text = settings_text(&repo, None, &no_key).await;
+        assert!(text.contains("Source:    service-account-key ("), "{text}");
+        assert!(text.contains("until the source of IAM tokens"), "{text}");
+
+        // Источник без `token_type = "iam"` сервер тоже не примет.
+        let broken = ProfileSettings {
+            token_type: TokenType::OAuth,
+            ..yc
+        };
+        let text = settings_text(&repo, None, &broken).await;
+        assert!(text.contains("`token_type` is not `iam`"), "{text}");
+    }
+
+    fn approved(profile: &str) -> MemoryApprovals {
+        let approvals = MemoryApprovals::default();
+        let write = ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]);
+        approvals.save(profile, &write).unwrap();
+        approvals
+    }
+
+    fn set_key(store: &MemoryStore) {
+        let (content, _) = crate::login::key_testing::key_file();
+        let key = ServiceAccountKey::from_json(content.as_bytes()).unwrap();
+        store.set_service_account_key("ci", &key).unwrap();
+    }
+
+    #[test]
+    fn forget_removes_the_approval_even_without_the_profile() {
+        let (_dir, repo, store) = setup();
+        let mut ui = ScriptedUi::default();
+        repo.upsert("ci", ProfileSettings::default()).unwrap();
+        store.set("ci", &ApiToken::new("t")).unwrap();
+        set_key(&store);
+        let approvals = approved("ci");
+        forget(&store, &repo, Some(&approvals), &mut ui, "ci").unwrap();
+        assert_eq!(approvals.load("ci").unwrap(), None);
+        assert!(!store.contains("ci").unwrap());
+        assert!(!store.contains_service_account_key("ci").unwrap());
+        assert_eq!(repo.get("ci").unwrap(), None);
+
+        // Профиля и токена уже нет, но одобрение осталось.
+        let approvals = approved("ci");
+        forget(&store, &repo, Some(&approvals), &mut ui, "ci").unwrap();
+        assert_eq!(approvals.load("ci").unwrap(), None);
+        assert!(ui.text().contains("no saved settings"), "{}", ui.text());
+    }
+
+    #[test]
+    fn forget_removes_nothing_when_the_approval_stays() {
+        let (_dir, repo, store) = setup();
+        let mut ui = ScriptedUi::default();
+        repo.upsert("ci", ProfileSettings::default()).unwrap();
+        store.set("ci", &ApiToken::new("t")).unwrap();
+        set_key(&store);
+        let mut approvals = approved("ci");
+        approvals.broken = true;
+        forget(&store, &repo, Some(&approvals), &mut ui, "ci").unwrap_err();
+        assert!(store.contains("ci").unwrap());
+        assert!(store.contains_service_account_key("ci").unwrap());
+        assert!(repo.get("ci").unwrap().is_some());
+
+        approvals.broken = false;
+        forget(&store, &repo, Some(&approvals), &mut ui, "ci").unwrap();
+        assert_eq!(repo.get("ci").unwrap(), None);
     }
 
     #[tokio::test]
@@ -942,7 +1399,7 @@ mod tests {
         );
 
         let mut ui = ScriptedUi::default();
-        status(&store, &repo, Some(&verifier), &mut ui, "cloud")
+        status(&store, &repo, None, Some(&verifier), &mut ui, "cloud")
             .await
             .unwrap();
         let text = ui.text();
@@ -989,9 +1446,16 @@ mod tests {
         assert!(ui.text().contains("as `jdoe`"), "{}", ui.text());
 
         let mut ui = ScriptedUi::default();
-        status(&store, &repo, Some(&verifier), &mut ui, DEFAULT_PROFILE)
-            .await
-            .unwrap();
+        status(
+            &store,
+            &repo,
+            None,
+            Some(&verifier),
+            &mut ui,
+            DEFAULT_PROFILE,
+        )
+        .await
+        .unwrap();
         let text = ui.text();
         assert!(text.contains("User:      jdoe"), "{text}");
         assert!(
@@ -1108,7 +1572,7 @@ mod tests {
 
         // Статус получает токен из yc и не печатает его.
         let mut ui = ScriptedUi::default();
-        status(&store, &repo, Some(&verifier), &mut ui, "fed")
+        status(&store, &repo, None, Some(&verifier), &mut ui, "fed")
             .await
             .unwrap();
         let text = ui.text();
@@ -1139,7 +1603,7 @@ mod tests {
         assert!(err.to_string().contains("--cloud-org-id"), "{err}");
 
         let mut ui = ScriptedUi::default();
-        logout(&store, &repo, &mut ui, "fed", false).unwrap();
+        logout(&store, &repo, &mut ui, "fed").unwrap();
         assert!(ui.text().contains("never stores"), "{}", ui.text());
 
         // Переход обратно на OAuth убирает настройки yc.
@@ -1240,7 +1704,7 @@ mod tests {
         );
 
         let mut ui = ScriptedUi::default();
-        status(&store, &repo, Some(&verifier), &mut ui, "robot")
+        status(&store, &repo, None, Some(&verifier), &mut ui, "robot")
             .await
             .unwrap();
         let text = ui.text();
@@ -1267,7 +1731,7 @@ mod tests {
         assert!(!format!("{err:#}").contains("secret-value"), "{err:#}");
 
         let mut ui = ScriptedUi::default();
-        logout(&store, &repo, &mut ui, "robot", false).unwrap();
+        logout(&store, &repo, &mut ui, "robot").unwrap();
         assert!(ui.text().contains("yc iam key delete"), "{}", ui.text());
         assert!(!store.contains_service_account_key("robot").unwrap());
         let err = login(&store, &repo, Some(&verifier), &mut ui, &args("robot"))
