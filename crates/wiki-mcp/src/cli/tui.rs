@@ -15,6 +15,7 @@ use anyhow::anyhow;
 use clap::Args;
 use mcp_kit::approval::{self, ApprovalStore};
 use mcp_kit::call::Session;
+use mcp_kit::exe::registration_path;
 use mcp_kit::registrations::{self, Registration, ServerIdentity};
 use mcp_kit::removed;
 use mcp_kit::settings::{ProfileConfig, SettingsSpec, ToolsetChoice};
@@ -26,8 +27,8 @@ use wiki_mcp_core::available_toolsets;
 
 use crate::cli::serve::{Setup, local_options};
 use crate::clients::claude::{self, SystemRunner};
-use crate::clients::{EXE_STEM, Scope, ServerSpec, codex};
-use crate::profiles::{DEFAULT_PROFILE, IamSourceKind, ProfileRepo, ProfileSettings};
+use crate::clients::{EXE_STEM, IDENTITY, Scope, ServerSpec, codex};
+use crate::profiles::{IamSourceKind, ProfileRepo, ProfileSettings};
 use crate::ui::CaptureUi;
 use crate::verify::{ME_PATH, current_user};
 
@@ -61,7 +62,7 @@ pub async fn run(_args: UiArgs) -> anyhow::Result<()> {
         repo: ProfileRepo::open_default()?,
         tokens: &KeyringStore,
         approvals: approvals.as_deref(),
-        exe: std::env::current_exe()
+        exe: registration_path()
             .map_err(|err| anyhow!("cannot determine the path of wiki-mcp: {err}"))?,
         codex_home: codex::default_codex_home().ok(),
     };
@@ -172,12 +173,7 @@ impl ServiceAdapter for WikiAdapter<'_> {
     }
 
     fn identity(&self) -> ServerIdentity<'_> {
-        ServerIdentity {
-            exe_stem: EXE_STEM,
-            default_profile: DEFAULT_PROFILE,
-            // `serve` не берёт профиль из окружения: такой переменной нет.
-            profile_env: "",
-        }
+        IDENTITY
     }
 
     fn load_profiles(&self) -> Result<Vec<ProfileView>, String> {
@@ -411,6 +407,7 @@ mod tests {
 
     use super::*;
     use crate::clients::TEST_EXE;
+    use crate::profiles::DEFAULT_PROFILE;
 
     fn adapter<'a>(dir: &Path, tokens: &'a MemoryStore) -> WikiAdapter<'a> {
         WikiAdapter {
@@ -687,6 +684,20 @@ mod tests {
         );
         let message = reregister(&reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
         assert!(!message.contains("Removed options"), "{message}");
+
+        // Запись в виде встроенной таблицы тоже не теряет остальные поля.
+        std::fs::write(
+            codex::config_path(&home),
+            "[mcp_servers]\nwiki = { command = \"wiki-mcp\", env = { RUST_LOG = \"info\" } }\n",
+        )
+        .unwrap();
+        reregister(&reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
+        let text = std::fs::read_to_string(codex::config_path(&home)).unwrap();
+        let found = registrations::codex_toml(&text, &IDENTITY).unwrap();
+        assert_eq!(found.len(), 1, "{text}");
+        assert_eq!(found[0].command, Path::new(TEST_EXE));
+        assert_eq!(found[0].args, reg.repaired_args());
+        assert!(text.contains("RUST_LOG = \"info\""), "{text}");
     }
 
     /// Записи, которые программа не меняет: инструкция с новой командой.

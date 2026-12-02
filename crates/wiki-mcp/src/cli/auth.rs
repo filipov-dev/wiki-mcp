@@ -58,8 +58,9 @@ pub enum AuthCommand {
     /// token, and the settings the server will run with (access and its approval, toolsets,
     /// custom tools, directories, limits).
     ///
-    /// Shows what would stop the server from starting. The token value is never printed. The
-    /// settings are changed with `wiki-mcp ui`.
+    /// If the server would not start, shows why after the profile and fails. A failed check of
+    /// the user does not fail the command. The token value is never printed. The settings are
+    /// changed with `wiki-mcp ui`.
     Status(StatusArgs),
     /// Remove the stored token and service account key of the profile from the system
     /// keychain.
@@ -407,7 +408,7 @@ pub async fn status<V: TokenVerifier>(
     ui.say(&format!("Profile:   {profile}"));
     let source = settings.refreshing_source();
     let account = match source {
-        None => status_stored(store, verifier, ui, profile, &settings).await?,
+        None => status_stored(store, verifier, ui, profile, &settings).await,
         Some(source) => status_iam(store, verifier, ui, profile, &settings, source).await,
     };
     ui.say(&format!(
@@ -433,26 +434,26 @@ pub async fn status<V: TokenVerifier>(
     }
     let checked = status_settings(repo, approvals, ui, profile, &settings.config());
     ui.say(&format!("Profiles:  {}", repo.path().display()));
-    if let Err(err) = checked {
-        ui.say(&format!(
-            "The server cannot start with the settings of the profile: {err:#}. Change them with \
-             `wiki-mcp ui`."
+
+    let mut problems = account.problems;
+    let mut fixes = Vec::new();
+    if let Some(args) = account.login_args {
+        fixes.push(format!(
+            "the account with `{EXE_STEM} auth login --profile {profile}{args}`"
         ));
     }
-    if !account.ready {
-        ui.say(match source {
-            None if source_without_iam(&settings) => {
-                "The server cannot start: the profile has `iam_source` but its `token_type` is \
-                 not `iam`. Fix it with `wiki-mcp auth login`."
-            }
-            None => "The server cannot start until the profile has a token and an organization.",
-            Some(_) => {
-                "The server cannot start until the source of IAM tokens is valid and the \
-                 profile has a Yandex Cloud organization."
-            }
-        });
+    if let Err(err) = checked {
+        problems.push(format!("{err:#}"));
+        fixes.push(format!("the settings with `{EXE_STEM} ui`"));
     }
-    Ok(())
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let mut message = format!("profile `{profile}` is not ready: {}", problems.join("; "));
+    if !fixes.is_empty() {
+        message.push_str(&format!(". Fix {}", fixes.join(" and ")));
+    }
+    Err(anyhow!(message))
 }
 
 /// Настройки, с которыми запустится сервер: те же проверки, что при запуске. Ошибка — он не
@@ -576,42 +577,59 @@ fn access_description(access: AccessLevel) -> &'static str {
     }
 }
 
-/// `iam_source` без `token_type = "iam"`: с таким профилем сервер не запускается
-/// ([`load_account`](crate::profiles::load_account)).
-fn source_without_iam(settings: &ProfileSettings) -> bool {
-    settings.token_type != TokenType::Iam && settings.iam_source.refreshes()
-}
-
 /// Учётная запись профиля для `auth status`.
 struct AccountStatus {
     /// Строка `User`.
     user: String,
     /// Строка `Wiki org`: организация из ответа Wiki.
     wiki_org: String,
-    /// Есть всё, без чего сервер не запустится: токен (или источник IAM-токенов) и
-    /// организация.
-    ready: bool,
+    /// Что не даёт серверу запуститься.
+    problems: Vec<String>,
+    /// Параметры `auth login --profile <имя>`, которые это исправят; `None` — команда не
+    /// поможет.
+    login_args: Option<String>,
 }
 
 impl AccountStatus {
-    fn new(user: impl Into<String>, ready: bool) -> Self {
+    fn new() -> Self {
         Self {
-            user: user.into(),
+            user: "-".to_owned(),
             wiki_org: "-".to_owned(),
-            ready,
+            problems: Vec::new(),
+            login_args: None,
         }
     }
 
-    /// Учётная запись готова, пользователь — по ответу Wiki на запрос `/v1/users/me`.
-    fn checked(user: anyhow::Result<CurrentUser>) -> Self {
-        match user {
-            Ok(user) => Self {
-                user: user.to_string(),
-                wiki_org: user.org.unwrap_or_else(|| "-".to_owned()),
-                ready: true,
-            },
-            Err(err) => Self::new(format!("check failed: {err:#}"), true),
+    /// Добавляет причину и параметры `auth login` (с пробелом в начале), которые её устранят.
+    fn problem(&mut self, problem: impl Into<String>, login_args: &str) {
+        self.problems.push(problem.into());
+        self.login_args.get_or_insert_default().push_str(login_args);
+    }
+
+    /// Добавляет причину, если нет организации Yandex Cloud: без неё нет IAM-токенов.
+    fn check_iam_org(&mut self, profile: &str, org: Option<&Organization>) {
+        let Some(org) = org else {
+            return self.problem("no Yandex Cloud organization", " --cloud-org-id <ID>");
+        };
+        // В этой ошибке уже есть команда, которая её исправит.
+        if let Err(err) = check_iam_org(profile, org) {
+            self.problems.push(err.to_string());
         }
+    }
+
+    /// Пользователь по ответу Wiki на запрос `/v1/users/me`; `None` — без проверки.
+    fn set_user(&mut self, user: Option<anyhow::Result<CurrentUser>>) {
+        self.user = match user {
+            None => "not checked (--skip-check)".to_owned(),
+            Some(Err(err)) => format!("check failed: {err:#}"),
+            Some(Ok(user)) => {
+                let text = user.to_string();
+                if let Some(org) = user.org {
+                    self.wiki_org = org;
+                }
+                text
+            }
+        };
     }
 }
 
@@ -622,37 +640,42 @@ async fn status_stored<V: TokenVerifier>(
     ui: &mut dyn Ui,
     profile: &str,
     settings: &ProfileSettings,
-) -> anyhow::Result<AccountStatus> {
-    let token = match store.get(profile) {
-        Ok(token) => Some(token),
-        Err(AuthError::NotFound { .. }) => None,
-        Err(err) => return Err(err.into()),
-    };
+) -> AccountStatus {
+    let mut account = AccountStatus::new();
     let token_type = settings.token_type;
-    ui.say(&format!(
-        "Token:     {}",
-        if token.is_some() {
-            format!("stored in the system keychain (service `{KEYRING_SERVICE}`)")
-        } else {
-            format!("not found; store it with `wiki-mcp auth login --profile {profile}`")
+    if token_type != TokenType::Iam && settings.iam_source.refreshes() {
+        account.problem("`iam_source` is set, but `token_type` is not `iam`", "");
+    }
+    let (token, state) = match store.get(profile) {
+        Ok(token) => (
+            Some(token),
+            format!("stored in the system keychain (service `{KEYRING_SERVICE}`)"),
+        ),
+        Err(AuthError::NotFound { .. }) => {
+            account.problem("no token in the system keychain", "");
+            (None, "not found".to_owned())
         }
-    ));
+        Err(err) => {
+            account.problems.push(err.to_string());
+            (None, "cannot be read".to_owned())
+        }
+    };
+    if settings.org.is_none() {
+        account.problem("no organization", "");
+    }
+    ui.say(&format!("Token:     {state}"));
     ui.say(&format!(
         "Type:      {} (Authorization: {})",
         token_type.label(),
         token_type.auth_scheme()
     ));
-    let (Some(token), Some(org)) = (&token, &settings.org) else {
-        return Ok(AccountStatus::new("-", false));
-    };
-    let mut account = match verifier {
-        Some(verifier) => {
-            AccountStatus::checked(verifier.current_user(token, token_type, org).await)
-        }
-        None => AccountStatus::new("not checked (--skip-check)", true),
-    };
-    account.ready = !source_without_iam(settings);
-    Ok(account)
+    if let (Some(token), Some(org)) = (&token, &settings.org) {
+        account.set_user(match verifier {
+            Some(verifier) => Some(verifier.current_user(token, token_type, org).await),
+            None => None,
+        });
+    }
+    account
 }
 
 /// Строки `Token`, `Type` и `Source` профиля с IAM-токенами из источника. С проверкой токен
@@ -665,6 +688,7 @@ async fn status_iam<V: TokenVerifier>(
     settings: &ProfileSettings,
     source: IamSourceKind,
 ) -> AccountStatus {
+    let mut account = AccountStatus::new();
     ui.say("Token:     not stored; obtained when needed and kept in memory only");
     ui.say(&format!(
         "Type:      {} (Authorization: {})",
@@ -672,7 +696,16 @@ async fn status_iam<V: TokenVerifier>(
         TokenType::Iam.auth_scheme()
     ));
     let iam = match source {
-        IamSourceKind::Yc => settings.yc_command().map(IamSource::Yc),
+        IamSourceKind::Yc => match settings.yc_command() {
+            Ok(command) => Some(IamSource::Yc(command)),
+            Err(err) => {
+                account.problem(
+                    format!("invalid yc settings: {err:#}"),
+                    " [--yc-path <PATH>] [--yc-profile <NAME>]",
+                );
+                None
+            }
+        },
         _ => match store.get_service_account_key(profile) {
             Ok(key) => {
                 ui.say(&format!(
@@ -682,31 +715,34 @@ async fn status_iam<V: TokenVerifier>(
                 ));
                 KeyExchange::new(key)
                     .map(IamSource::ServiceAccountKey)
-                    .map_err(anyhow::Error::from)
+                    .map_err(|err| account.problems.push(err.to_string()))
+                    .ok()
             }
-            Err(err) => Err(err.into()),
+            Err(AuthError::KeyNotFound { .. }) => {
+                account.problem(
+                    "no service account key in the system keychain",
+                    " --service-account-key <FILE>",
+                );
+                None
+            }
+            Err(err) => {
+                account.problems.push(err.to_string());
+                None
+            }
         },
     };
-    let iam = match iam {
-        Ok(iam) => {
-            ui.say(&format!("Source:    {}", iam.display()));
-            iam
-        }
-        Err(err) => {
-            ui.say(&format!("Source:    {} ({err:#})", source_name(source)));
-            return AccountStatus::new("-", false);
-        }
-    };
-    let Some(org) = &settings.org else {
-        return AccountStatus::new("-", false);
-    };
-    if let Err(err) = check_iam_org(profile, org) {
-        return AccountStatus::new(format!("check failed: {err:#}"), false);
+    ui.say(&match &iam {
+        Some(iam) => format!("Source:    {}", iam.display()),
+        None => format!("Source:    {} (not ready)", source_name(source)),
+    });
+    account.check_iam_org(profile, settings.org.as_ref());
+    if let (Some(iam), Some(org), true) = (iam, &settings.org, account.problems.is_empty()) {
+        account.set_user(match verifier {
+            Some(verifier) => Some(iam_user(verifier, iam, org).await),
+            None => None,
+        });
     }
-    match verifier {
-        Some(verifier) => AccountStatus::checked(iam_user(verifier, iam, org).await),
-        None => AccountStatus::new("not checked (--skip-check)", true),
-    }
+    account
 }
 
 async fn iam_user<V: TokenVerifier>(
@@ -820,6 +856,45 @@ mod tests {
     use crate::verify::ME_PATH;
     use crate::verify::testing::FakeVerifier;
 
+    /// Хранилище, которое не открывается.
+    struct BrokenStore;
+
+    impl BrokenStore {
+        fn error() -> AuthError {
+            AuthError::Unavailable("locked".into())
+        }
+    }
+
+    impl TokenStore for BrokenStore {
+        fn get(&self, _profile: &str) -> Result<ApiToken, AuthError> {
+            Err(Self::error())
+        }
+
+        fn set(&self, _profile: &str, _token: &ApiToken) -> Result<(), AuthError> {
+            Err(Self::error())
+        }
+
+        fn delete(&self, _profile: &str) -> Result<(), AuthError> {
+            Err(Self::error())
+        }
+
+        fn get_service_account_key(&self, _profile: &str) -> Result<ServiceAccountKey, AuthError> {
+            Err(Self::error())
+        }
+
+        fn set_service_account_key(
+            &self,
+            _profile: &str,
+            _key: &ServiceAccountKey,
+        ) -> Result<(), AuthError> {
+            Err(Self::error())
+        }
+
+        fn delete_service_account_key(&self, _profile: &str) -> Result<(), AuthError> {
+            Err(Self::error())
+        }
+    }
+
     fn verifier() -> FakeVerifier {
         FakeVerifier {
             valid_token: "good-token".into(),
@@ -851,17 +926,15 @@ mod tests {
     async fn login_status_logout() {
         let (_dir, repo, store) = setup();
         let mut ui = ScriptedUi::default();
-        status(&store, &repo, None, Some(&verifier()), &mut ui, "ci")
+        let err = status(&store, &repo, None, Some(&verifier()), &mut ui, "ci")
             .await
-            .unwrap();
+            .unwrap_err();
         assert!(ui.text().contains("Token:     not found"), "{}", ui.text());
         assert!(ui.text().contains("Org:       not set"), "{}", ui.text());
-        assert!(
-            ui.text().contains(
-                "The server cannot start until the profile has a token and an organization."
-            ),
-            "{}",
-            ui.text()
+        assert_eq!(
+            err.to_string(),
+            "profile `ci` is not ready: no token in the system keychain; no organization. Fix \
+             the account with `wiki-mcp auth login --profile ci`"
         );
 
         let mut ui = ScriptedUi {
@@ -1099,18 +1172,39 @@ mod tests {
         assert!(ui.text().contains("not checked (--skip-check)"));
     }
 
-    /// Строки настроек `auth status` профиля `ci` (без токена).
+    /// Вывод `auth status` исправного профиля `ci`. Нет организации — подставляется
+    /// тестовая; токен есть.
     async fn settings_text(
         repo: &ProfileRepo,
         approvals: Option<&dyn ApprovalStore>,
         settings: &ProfileSettings,
     ) -> String {
-        repo.upsert("ci", settings.clone()).unwrap();
+        let (text, problem) = status_of(repo, approvals, settings, true).await;
+        assert_eq!(problem, None, "{text}");
+        text
+    }
+
+    /// Вывод и ошибка `auth status` профиля `ci`. С `ready` есть токен и организация.
+    async fn status_of(
+        repo: &ProfileRepo,
+        approvals: Option<&dyn ApprovalStore>,
+        settings: &ProfileSettings,
+        ready: bool,
+    ) -> (String, Option<String>) {
+        let store = MemoryStore::new();
+        let mut settings = settings.clone();
+        if ready {
+            store.set("ci", &ApiToken::new("good-token")).unwrap();
+            let org = || Organization::new(OrgKind::Yandex360, "1").unwrap();
+            settings.org.get_or_insert_with(org);
+        }
+        repo.upsert("ci", settings).unwrap();
         let mut ui = ScriptedUi::default();
-        status::<FakeVerifier>(&MemoryStore::new(), repo, approvals, None, &mut ui, "ci")
-            .await
-            .unwrap();
-        ui.text()
+        let result = status::<FakeVerifier>(&store, repo, approvals, None, &mut ui, "ci").await;
+        let text = ui.text();
+        // Отчёт выводится целиком и при ошибке.
+        assert!(text.contains("Profiles:  "), "{text}");
+        (text, result.err().map(|err| format!("{err:#}")))
     }
 
     const TOOLS_TOML: &str = r#"
@@ -1246,14 +1340,85 @@ args = { idx = 42 }
                 "relative",
             ),
         ] {
-            let text = settings_text(&repo, None, &settings).await;
-            let problem = text
-                .lines()
-                .find(|line| line.contains("cannot start with the settings of the profile"))
-                .unwrap_or_else(|| panic!("{text}"));
+            let (text, problem) = status_of(&repo, None, &settings, true).await;
+            let problem = problem.unwrap_or_else(|| panic!("{text}"));
+            assert!(
+                problem.starts_with("profile `ci` is not ready: "),
+                "{problem}"
+            );
             assert!(problem.contains(expected), "{problem}");
-            assert!(problem.contains("`wiki-mcp ui`"), "{problem}");
+            assert!(
+                problem.ends_with(". Fix the settings with `wiki-mcp ui`"),
+                "{problem}"
+            );
+
+            // Учётная запись и настройки не мешают друг другу.
+            let (_, problem) = status_of(&repo, None, &settings, false).await;
+            let problem = problem.unwrap();
+            assert!(
+                problem.contains("no token in the system keychain; no organization; "),
+                "{problem}"
+            );
+            assert!(problem.contains(expected), "{problem}");
+            assert!(
+                problem.ends_with(
+                    "Fix the account with `wiki-mcp auth login --profile ci` and the settings \
+                     with `wiki-mcp ui`"
+                ),
+                "{problem}"
+            );
         }
+    }
+
+    /// Каждой причины достаточно, чтобы команда завершилась ошибкой.
+    #[tokio::test]
+    async fn status_fails_without_a_token_or_an_organization() {
+        let (_dir, repo, store) = setup();
+        let mut settings = ProfileSettings {
+            org: Some(Organization::new(OrgKind::Yandex360, "1").unwrap()),
+            ..Default::default()
+        };
+        let (_, problem) = status_of(&repo, None, &settings, false).await;
+        assert_eq!(
+            problem.unwrap(),
+            "profile `ci` is not ready: no token in the system keychain. Fix the account with \
+             `wiki-mcp auth login --profile ci`"
+        );
+
+        settings.org = None;
+        repo.upsert("ci", settings).unwrap();
+        store.set("ci", &ApiToken::new("good-token")).unwrap();
+        let mut ui = ScriptedUi::default();
+        let err = status::<FakeVerifier>(&store, &repo, None, None, &mut ui, "ci")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "profile `ci` is not ready: no organization. Fix the account with \
+             `wiki-mcp auth login --profile ci`"
+        );
+    }
+
+    /// Хранилище недоступно: отчёт всё равно полный, а подсказка — из самой ошибки.
+    #[tokio::test]
+    async fn status_fails_when_the_keychain_cannot_be_read() {
+        let (_dir, repo, _) = setup();
+        let settings = ProfileSettings {
+            org: Some(Organization::new(OrgKind::Yandex360, "1").unwrap()),
+            ..Default::default()
+        };
+        repo.upsert("ci", settings).unwrap();
+        let mut ui = ScriptedUi::default();
+        let err = status::<FakeVerifier>(&BrokenStore, &repo, None, None, &mut ui, "ci")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "profile `ci` is not ready: the system keychain is not available: locked"
+        );
+        let text = ui.text();
+        assert!(text.contains("Token:     cannot be read"), "{text}");
+        assert!(text.contains("Profiles:  "), "{text}");
     }
 
     #[tokio::test]
@@ -1266,32 +1431,77 @@ args = { idx = 42 }
             ..Default::default()
         };
         yc.use_iam_source(IamSourceKind::Yc);
-        let text = settings_text(&repo, None, &yc).await;
+        let (text, problem) = status_of(&repo, None, &yc, false).await;
+        assert_eq!(problem, None, "{text}");
         assert!(text.contains("Token:     not stored"), "{text}");
         assert!(text.contains("X-Cloud-Org-Id"), "{text}");
-        assert!(!text.contains("cannot start"), "{text}");
 
-        // С организацией Yandex 360 и без ключа сервер не запустится.
+        // С организацией Yandex 360, с неверными настройками yc и без ключа сервер не
+        // запустится.
         let wrong_org = ProfileSettings {
             org: Some(Organization::new(OrgKind::Yandex360, "1").unwrap()),
             ..yc.clone()
         };
-        let text = settings_text(&repo, None, &wrong_org).await;
-        assert!(text.contains("only with a Yandex Cloud"), "{text}");
-        assert!(text.contains("until the source of IAM tokens"), "{text}");
+        let (_, problem) = status_of(&repo, None, &wrong_org, false).await;
+        let problem = problem.unwrap();
+        assert!(problem.contains("only with a Yandex Cloud"), "{problem}");
+        assert!(
+            problem.ends_with("--profile ci --cloud-org-id <ID>`"),
+            "{problem}"
+        );
+        let broken_yc = ProfileSettings {
+            yc_path: Some("yc".into()),
+            org: None,
+            ..yc.clone()
+        };
+        let (text, problem) = status_of(&repo, None, &broken_yc, false).await;
+        let problem = problem.unwrap();
+        assert!(text.contains("Source:    yc (not ready)"), "{text}");
+        assert!(text.contains("User:      -"), "{text}");
+        assert!(
+            problem.contains("invalid yc settings: the path to yc must be absolute: `yc`; no "),
+            "{problem}"
+        );
+        assert!(
+            problem.ends_with(
+                "`wiki-mcp auth login --profile ci [--yc-path <PATH>] [--yc-profile <NAME>] \
+                 --cloud-org-id <ID>`"
+            ),
+            "{problem}"
+        );
         let mut no_key = yc.clone();
         no_key.use_iam_source(IamSourceKind::ServiceAccountKey);
-        let text = settings_text(&repo, None, &no_key).await;
-        assert!(text.contains("Source:    service-account-key ("), "{text}");
-        assert!(text.contains("until the source of IAM tokens"), "{text}");
+        let (text, problem) = status_of(&repo, None, &no_key, false).await;
+        assert!(
+            text.contains("Source:    service-account-key (not ready)"),
+            "{text}"
+        );
+        assert_eq!(
+            problem.unwrap(),
+            "profile `ci` is not ready: no service account key in the system keychain. Fix the \
+             account with `wiki-mcp auth login --profile ci --service-account-key <FILE>`"
+        );
+        repo.upsert("ci", no_key).unwrap();
+        let mut ui = ScriptedUi::default();
+        let err = status::<FakeVerifier>(&BrokenStore, &repo, None, None, &mut ui, "ci")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "profile `ci` is not ready: the system keychain is not available: locked"
+        );
 
         // Источник без `token_type = "iam"` сервер тоже не примет.
         let broken = ProfileSettings {
             token_type: TokenType::OAuth,
             ..yc
         };
-        let text = settings_text(&repo, None, &broken).await;
-        assert!(text.contains("`token_type` is not `iam`"), "{text}");
+        let (_, problem) = status_of(&repo, None, &broken, true).await;
+        let problem = problem.unwrap();
+        assert!(
+            problem.contains("`iam_source` is set, but `token_type` is not `iam`. Fix the account"),
+            "{problem}"
+        );
     }
 
     fn approved(profile: &str) -> MemoryApprovals {
