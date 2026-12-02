@@ -42,7 +42,9 @@ rewrite() {
     rm -f "$tmp"
     return 1
   fi
-  mv "$tmp" "$file"
+  # Не mv: mktemp создаёт файл с правами 0600, и они перешли бы на исходный.
+  cat "$tmp" > "$file"
+  rm -f "$tmp"
 }
 
 log "==> Cargo.toml: $OLD -> $NEW"

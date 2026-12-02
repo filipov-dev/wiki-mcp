@@ -4,8 +4,8 @@
 #   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/ci/windows-smoke.ps1 <binary>
 #
 #   - бинарник запускается: --version, --help, auth --help, serve --help;
-#   - профиль без токена: auth status показывает «Token: not found» и что сервер
-#     не запустится, serve завершается понятной ошибкой без паники и без вывода
+#   - профиль без токена: auth status показывает «Token: not found» и завершается
+#     ошибкой с причинами, serve — понятной ошибкой без паники и без вывода
 #     в stdout;
 #   - serve --http-config на loopback: /health, 401 без токена, 400 без организации,
 #     MCP initialize и tools/list с фиктивным OAuth-токеном (хранилище токенов
@@ -336,13 +336,13 @@ function Assert-Match($Result, [string]$Pattern, [string]$What) {
 # Проверки без сохранённого токена: по ним видно, что пользователь без профиля
 # получает понятные сообщения, а не панику.
 function Test-WithoutToken {
-  Write-Step 'auth status without a token'
+  Write-Step 'auth status without a token: the report and an error are expected'
   $r = Invoke-Bin @('auth', 'status', '--skip-check', '--profile', $SmokeProfile)
   Assert-NoPanic $r 'auth status'
-  if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.All); throw "auth status without a token: code $($r.Code)" }
+  if ($r.Code -eq 0) { [Console]::Error.WriteLine($r.All); throw 'auth status succeeded without a token' }
   Assert-Match $r 'Token:\s+not found' 'auth status without a token'
   Assert-Match $r 'Settings:\s+none' 'auth status without a token'
-  Assert-Match $r 'cannot start until the profile has a token' 'auth status without a token'
+  Assert-Match $r 'is not ready: no token in the system keychain; no organization' 'auth status without a token'
 
   Write-Step 'serve without a token: a clear error is expected'
   $r = Invoke-McpSession

@@ -24,6 +24,8 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use clap::Args;
 use mcp_kit::AccessLevel;
+use mcp_kit::exe::registration_path;
+use mcp_kit::registrations::ConfigPaths;
 use wiki_api::Organization;
 use wiki_api::auth::{AuthError, KeyringStore, TokenStore};
 use wiki_api::iam::{IamSource, KeyExchange};
@@ -56,6 +58,11 @@ token.
 
 A new profile is read-only. connect does not change the settings of an existing profile: the \
 access, toolsets and other settings are changed only in `wiki-mcp ui`.
+
+An entry of this server with the same name is updated. In Claude Code it is added again, so \
+connect does this only when no environment variables of the entry would be lost; otherwise it \
+changes nothing and tells you what to do. An entry that already runs this command is left as \
+it is. In Codex only `command` and `args` change.
 
 Links open in the default browser; over SSH, without a graphical session or with \
 --no-browser they are only printed.
@@ -152,7 +159,7 @@ impl ConnectArgs {
 }
 
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
-    let exe = std::env::current_exe().context("cannot determine the path of wiki-mcp")?;
+    let exe = registration_path().context("cannot determine the path of wiki-mcp")?;
     let codex_home = match args.client {
         ClientKind::Codex => codex::default_codex_home()?,
         ClientKind::ClaudeCode => PathBuf::new(),
@@ -166,6 +173,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         ui: &mut TerminalUi,
         exe,
         codex_home,
+        paths: ConfigPaths::discover(std::env::current_dir().ok().as_deref()),
         browser: decide(args.no_browser, &BrowserEnv::current()),
     };
     connect(&mut env, &args).await
@@ -181,6 +189,8 @@ pub struct ConnectEnv<'a, V> {
     pub ui: &'a mut dyn Ui,
     pub exe: PathBuf,
     pub codex_home: PathBuf,
+    /// Где искать прежнюю запись Claude Code.
+    pub paths: ConfigPaths,
     /// Открывать ли ссылки в браузере (решается в `run` по флагу и окружению).
     pub browser: BrowserDecision,
 }
@@ -242,6 +252,8 @@ pub async fn connect<V: TokenVerifier>(
         .transpose()?;
     let mut settings = env.repo.get(&profile)?.unwrap_or_default();
     let spec = ServerSpec::new(&args.name, &env.exe, &profile)?;
+    let claude_up_to_date =
+        client == ClientKind::ClaudeCode && claude::is_up_to_date(&env.paths, args.scope, &spec)?;
     let iam_source = args.iam_source(&settings)?;
     // Источник IAM-токенов проверяется до первого вопроса: настройки `yc` и файл ключа.
     let iam = match iam_source {
@@ -266,6 +278,7 @@ pub async fn connect<V: TokenVerifier>(
         }
     };
     match client {
+        ClientKind::ClaudeCode if claude_up_to_date => {}
         ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
         ClientKind::Codex => codex::ensure_scope(args.scope)?,
     }
@@ -308,6 +321,10 @@ pub async fn connect<V: TokenVerifier>(
     ));
 
     let registered = match client {
+        ClientKind::ClaudeCode if claude_up_to_date => {
+            env.ui.say("Claude Code config already up to date.");
+            true
+        }
         ClientKind::ClaudeCode => {
             claude::register(env.runner, env.ui, args.scope, &spec, args.yes)?
         }
@@ -466,16 +483,18 @@ async fn oauth_token<V: TokenVerifier>(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use mcp_kit::ProfileAccess;
     use mcp_kit::settings::{Limits, ProfileConfig};
+    use serde_json::{Value, json};
     use wiki_api::ApiToken;
     use wiki_api::auth::MemoryStore;
 
     use super::*;
     use crate::browser::SkipReason;
     use crate::clients::TEST_EXE;
-    use crate::clients::claude::testing::FakeRunner;
+    use crate::clients::claude::testing::{FakeRunner, exists, get_output};
     use crate::oauth::{CLIENT_NEW_URL, authorize_url};
     use crate::ui::testing::ScriptedUi;
     use crate::verify::testing::FakeVerifier;
@@ -491,6 +510,7 @@ mod tests {
         runner: FakeRunner,
         ui: ScriptedUi,
         codex_home: PathBuf,
+        paths: ConfigPaths,
         browser: BrowserDecision,
     }
 
@@ -507,6 +527,11 @@ mod tests {
                 runner: FakeRunner::default(),
                 ui: ScriptedUi::default(),
                 codex_home: dir.path().join("codex"),
+                paths: ConfigPaths {
+                    claude_json: Some(dir.path().join(".claude.json")),
+                    project_mcp_json: Some(dir.path().join(".mcp.json")),
+                    codex_config: None,
+                },
                 browser: BrowserDecision::Skip(SkipReason::Flag),
                 _dir: dir,
             }
@@ -547,6 +572,7 @@ mod tests {
                 ui: &mut self.ui,
                 exe: PathBuf::from(TEST_EXE),
                 codex_home: self.codex_home.clone(),
+                paths: self.paths.clone(),
                 browser: self.browser,
             };
             connect(&mut env, args).await
@@ -554,6 +580,26 @@ mod tests {
 
         fn codex_config(&self) -> Option<String> {
             fs::read_to_string(codex::config_path(&self.codex_home)).ok()
+        }
+
+        /// Файл Claude Code этой области.
+        fn claude_config(&self, scope: Scope) -> &Path {
+            match scope {
+                Scope::User => &self.paths.claude_json,
+                Scope::Project => &self.paths.project_mcp_json,
+            }
+            .as_deref()
+            .unwrap()
+        }
+
+        /// Прежняя запись `wiki` в Claude Code.
+        fn claude_entry(&self, scope: Scope, command: &str, args: &[&str], env: Value) {
+            let entry = json!({"command": command, "args": args, "env": env});
+            fs::write(
+                self.claude_config(scope),
+                json!({"mcpServers": {"wiki": entry}}).to_string(),
+            )
+            .unwrap();
         }
     }
 
@@ -1064,6 +1110,124 @@ mod tests {
         );
         let settings = fx.repo.get("codex").unwrap().unwrap();
         assert_eq!(settings.token_type, TokenType::OAuth);
+    }
+
+    const OLD_EXE: &str = "/old/wiki-mcp";
+
+    /// Новая запись потеряла бы переменные: ошибка до любых изменений, `claude` не запускается.
+    #[tokio::test]
+    async fn claude_entry_with_variables_is_not_replaced() {
+        for (scope, yes) in [
+            (Scope::User, false),
+            (Scope::User, true),
+            (Scope::Project, true),
+        ] {
+            let mut fx = Fixture::new();
+            fx.claude_entry(
+                scope,
+                OLD_EXE,
+                &["serve", "--profile", "claude-code"],
+                json!({"HTTPS_PROXY": "http://secret-value", "RUST_LOG": "secret-level"}),
+            );
+            let before = fs::read_to_string(fx.claude_config(scope)).unwrap();
+            let mut args = args(ClientKind::ClaudeCode);
+            args.scope = scope;
+            args.yes = yes;
+            let err = fx.connect(&args).await.unwrap_err().to_string();
+            let spec = ServerSpec::new("wiki", Path::new(TEST_EXE), "claude-code").unwrap();
+            for expected in [
+                "`wiki`".to_owned(),
+                "(HTTPS_PROXY, RUST_LOG)".to_owned(),
+                format!("by hand to `{}`", spec.display()),
+                format!("`claude mcp remove --scope {} wiki`", scope.as_str()),
+            ] {
+                assert!(err.contains(&expected), "{expected}: {err}");
+            }
+            assert!(!err.contains("secret"), "{err}");
+            assert!(fx.runner.calls.is_empty());
+            assert!(fx.ui.output.is_empty());
+            assert!(fx.ui.questions.is_empty());
+            assert_eq!(fx.repo.get("claude-code").unwrap(), None);
+            let after = fs::read_to_string(fx.claude_config(scope)).unwrap();
+            assert_eq!(after, before);
+        }
+    }
+
+    /// Запись уже запускает эту команду: `claude` не запускается, даже если есть переменные.
+    #[tokio::test]
+    async fn claude_entry_with_the_same_command_is_kept() {
+        let mut fx = Fixture::new().with_profile("claude-code");
+        fx.claude_entry(
+            Scope::User,
+            TEST_EXE,
+            &["serve", "--profile", "claude-code"],
+            json!({"RUST_LOG": "info"}),
+        );
+        fx.tokens(&["good-token"]);
+        fx.connect(&args(ClientKind::ClaudeCode)).await.unwrap();
+        assert!(fx.runner.calls.is_empty());
+        assert!(fx.ui.questions.is_empty());
+        let text = fx.ui.text();
+        assert!(text.contains("config already up to date"), "{text}");
+        // Токен и профиль сохраняются, как и при новой записи.
+        assert_eq!(fx.store.get("claude-code").unwrap().expose(), "good-token");
+        let settings = fx.repo.get("claude-code").unwrap().unwrap();
+        assert_eq!(settings.client.as_deref(), Some("claude-code"));
+    }
+
+    /// Без переменных своя запись заменяется, как раньше. Переменные в записи другой области
+    /// не мешают.
+    #[tokio::test]
+    async fn claude_entry_without_variables_is_replaced() {
+        let mut fx = Fixture::new().with_profile("claude-code");
+        let old = ["serve", "--profile", "claude-code", "--allow-write"];
+        fx.claude_entry(Scope::User, OLD_EXE, &old, json!({}));
+        fx.claude_entry(Scope::Project, OLD_EXE, &old, json!({"RUST_LOG": "info"}));
+        fx.runner.results = [
+            claude::CommandOutput {
+                success: true,
+                ..Default::default()
+            },
+            exists(),
+            get_output(OLD_EXE),
+        ]
+        .into();
+        fx.tokens(&["good-token"]);
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        fx.connect(&args).await.unwrap();
+        let spec = ServerSpec::new("wiki", Path::new(TEST_EXE), "claude-code").unwrap();
+        assert_eq!(
+            fx.runner.calls,
+            [
+                vec!["--version".to_owned()],
+                claude::add_args(Scope::User, &spec),
+                claude::get_args("wiki"),
+                claude::remove_args(Scope::User, "wiki"),
+                claude::add_args(Scope::User, &spec),
+            ]
+        );
+    }
+
+    /// Конфигурацию не прочитать: переменные не проверить, поэтому ошибка. Файл другой
+    /// области не мешает.
+    #[tokio::test]
+    async fn unreadable_claude_config_stops_connect() {
+        let mut fx = Fixture::new().with_profile("claude-code");
+        fs::write(fx.claude_config(Scope::User), "{ secret-value").unwrap();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        let err = fx.connect(&args).await.unwrap_err().to_string();
+        assert!(err.contains(".claude.json"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(!err.contains("secret-value"), "{err}");
+        assert!(fx.runner.calls.is_empty());
+        assert!(fx.ui.output.is_empty());
+
+        args.scope = Scope::Project;
+        fx.tokens(&["good-token"]);
+        fx.connect(&args).await.unwrap();
+        assert_eq!(fx.runner.calls.len(), 2);
     }
 
     /// `connect --yc-profile`: без OAuth-приложения и токена, `yc` — подменный скрипт.
