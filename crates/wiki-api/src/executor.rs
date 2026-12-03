@@ -3,7 +3,7 @@
 //! Исполнитель не зависит от таблицы операций: он принимает метод, относительный путь,
 //! query и тело ([`ApiRequest`]). Все сгенерированные инструменты и `api_request` работают
 //! через [`ApiClient::execute`]. Это граница безопасности:
-//! - путь проверяется [`validate_relative_path`] (только `/v1/...`) и приклеивается к
+//! - путь проверяется [`validate_request_path`] (только `/v1/...`) и приклеивается к
 //!   `base_url`, поэтому запрос не уходит на другой хост;
 //! - заголовки `Authorization` и `X-Org-Id`/`X-Cloud-Org-Id` формируются только здесь,
 //!   запрос не может их переопределить; заголовки авторизации и организации помечены как
@@ -36,7 +36,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::iam::{IamError, IamTokens};
 use crate::token::ApiToken;
 
-pub use crate::path::{render_path, validate_relative_path};
+pub use crate::path::{render_path, validate_relative_path, validate_request_path};
 
 /// Базовый адрес публичного API Wiki. Пути запросов включают версию (`/v1/...`).
 pub const DEFAULT_BASE_URL: &str = "https://api.wiki.yandex.net";
@@ -716,7 +716,7 @@ impl ApiClient {
 
     /// Собирает URL: префикс пути из `base_url` + проверенный относительный путь + query.
     fn build_url(&self, path: &str, query: &[(String, String)]) -> Result<url::Url, ApiError> {
-        validate_relative_path(path)?;
+        validate_request_path(path)?;
 
         let mut url = self.config.base_url.clone();
         let prefix = url.path().trim_end_matches('/').to_string();
