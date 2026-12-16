@@ -225,7 +225,27 @@ grep -q "Org: *Yandex 360 \`$ORG_ID\`" "$WORK/status.out" \
 no_token "$WORK/status.out" "auth status"
 sed 's/^/    /' "$WORK/status.out" >&2
 
-log "==> serve: MCP initialize и tools/list (профиль только для чтения)"
+log "==> serve: ворота для агента без связок"
+mcp_session || true
+no_panic "$WORK/mcp.err" "serve (агент без связок)"
+if ! grep -q '"id":1,.*"serverInfo"' "$WORK/mcp.out"; then
+  cat "$WORK/mcp.out" "$WORK/mcp.err" >&2
+  die "serve не ответил на initialize"
+fi
+grep -q '"name":"access_status"' "$WORK/mcp.out" \
+  || { cat "$WORK/mcp.out" "$WORK/mcp.err" >&2; die "агент без связок получил не только access_status"; }
+grep -q '"name":"get_page"' "$WORK/mcp.out" \
+  && { cat "$WORK/mcp.out" >&2; die "агент без связок видит инструменты Wiki"; }
+AGENT_KEY="$(sed -n 's/.*the agent `\([a-zA-Z0-9_-]*\)` is not bound.*/\1/p' "$WORK/mcp.err" | head -n 1)"
+[ -n "$AGENT_KEY" ] || { cat "$WORK/mcp.err" >&2; die "serve не назвал ключ агента в предупреждении"; }
+log "    агент: $AGENT_KEY — связываю через secret-tool"
+# Группа destructive + все наборы: не сужает права профиля в следующих секциях.
+printf '%s' '{"level":"destructive","all_toolsets":true,"toolsets":[]}' \
+  | secret-tool store --label="wiki-mcp smoke group" service wiki-mcp.group username default
+printf '%s' "[{\"agent\":\"$AGENT_KEY\",\"groups\":[\"default\"]}]" \
+  | secret-tool store --label="wiki-mcp smoke bindings" service wiki-mcp.agents username "$PROFILE"
+
+log "==> serve: MCP initialize и tools/list (профиль только для чтения, агент связан)"
 mcp_session || true
 no_panic "$WORK/mcp.err" "serve"
 no_token "$WORK/mcp.out" "serve"
