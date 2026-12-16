@@ -2,6 +2,8 @@
 //!
 //! `main` только разбирает аргументы и вызывает модуль подкоманды из [`cli`].
 
+#[cfg_attr(windows, allow(dead_code))]
+mod access;
 mod browser;
 mod cli;
 mod clients;
