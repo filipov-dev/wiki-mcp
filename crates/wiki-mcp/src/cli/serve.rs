@@ -144,6 +144,7 @@ async fn run_stdio(profile: &str) -> anyhow::Result<()> {
     let settings = repo.get_or_default(profile)?;
     init_logging(settings.log_level.as_deref())?;
     let approvals = approval::platform_store(EXE_STEM);
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut setup = Setup::load(
         profile,
         &settings,

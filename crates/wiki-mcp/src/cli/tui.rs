@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
+use mcp_kit::access::bindings;
+use mcp_kit::approval::policy::PolicyStore as _;
 use mcp_kit::approval::{self, ApprovalStore};
 use mcp_kit::call::Session;
 use mcp_kit::exe::registration_path;
@@ -275,6 +277,113 @@ impl ServiceAdapter for WikiAdapter<'_> {
             std::env::current_dir().ok().as_deref(),
         )
     }
+
+    fn rename_profile(&self, old: &str, new: &str) -> Result<String, String> {
+        rename_profile(self, old, new)
+    }
+}
+
+/// Переименование профиля: настройки, токен и ключ сервисного аккаунта, одобренные
+/// права, связки агентов и записи в MCP-клиентах этой регистрации. При сбое старый
+/// профиль остаётся как был; повтор безопасен.
+fn rename_profile(adapter: &WikiAdapter<'_>, old: &str, new: &str) -> Result<String, String> {
+    if old == new {
+        return Err("the name did not change".into());
+    }
+    crate::profiles::validate_profile_name(new).map_err(|err| err.to_string())?;
+    let settings = match adapter.repo.get(old).map_err(|err| format!("{err:#}"))? {
+        Some(settings) => settings,
+        None => return Err(format!("profile `{old}` is not in profiles.toml")),
+    };
+    if adapter
+        .repo
+        .get(new)
+        .map_err(|err| format!("{err:#}"))?
+        .is_some()
+    {
+        return Err(format!("profile `{new}` already exists"));
+    }
+
+    // 1. Настройки под новым именем (в `profiles.toml` пока оба).
+    adapter
+        .repo
+        .upsert(new, settings)
+        .map_err(|err| format!("{err:#}"))?;
+
+    // 2. Токен и ключ сервисного аккаунта.
+    match adapter.tokens.get(old) {
+        Ok(token) => adapter
+            .tokens
+            .set(new, &token)
+            .map_err(|err| format!("{err}"))?,
+        Err(wiki_api::auth::AuthError::NotFound { .. }) => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    match adapter.tokens.get_service_account_key(old) {
+        Ok(key) => adapter
+            .tokens
+            .set_service_account_key(new, &key)
+            .map_err(|err| err.to_string())?,
+        Err(wiki_api::auth::AuthError::KeyNotFound { .. }) => {}
+        Err(err) => return Err(err.to_string()),
+    }
+
+    // 3. Одобренные права (macOS): копия, затем удаление старого одобрения.
+    if let Some(store) = adapter.approvals
+        && let Some(access) = store.load(old).map_err(|err| err.to_string())?
+    {
+        store.save(new, &access).map_err(|err| err.to_string())?;
+        store.remove(old).map_err(|err| err.to_string())?;
+    }
+
+    // 4. Связки агентов (`wiki-mcp.agents`): перезапись без одобрения — состав уже
+    //    одобрен под старым именем, меняется только ключ.
+    let bindings_store =
+        bindings::forget_store(crate::clients::EXE_STEM).map_err(|err| format!("{err:#}"))?;
+    let bound =
+        bindings::load_bindings_with(&bindings_store, old).map_err(|err| format!("{err:#}"))?;
+    if !bound.is_empty() {
+        bindings::rewrite_bindings_raw(&bindings_store, new, &bound)
+            .map_err(|err| format!("{err:#}"))?;
+        bindings_store.remove(old).map_err(|err| err.to_string())?;
+    }
+
+    // 5. `profiles.toml`: старая запись удаляется последней.
+    adapter.repo.remove(old).map_err(|err| format!("{err:#}"))?;
+
+    // 6. Регистрации в клиентах: та же команда, но с новым профилем. Записи, которые
+    //    нельзя обновить без потерь, перечисляются в ответе.
+    let cwd = std::env::current_dir().ok();
+    let found = registrations::find(
+        &registrations::ConfigPaths::discover(cwd.as_deref()),
+        &adapter.identity(),
+    );
+    let mut updated = 0usize;
+    let mut manual = Vec::new();
+    for registration in &found.registrations {
+        if registration.serve.profile != old || !registration.is_stdio_serve() {
+            continue;
+        }
+        let mut renamed = registration.clone();
+        renamed.serve.profile = new.to_owned();
+        match reregister(
+            &renamed,
+            &adapter.exe,
+            adapter.codex_home.as_deref(),
+            cwd.as_deref(),
+        ) {
+            Ok(_) => updated += 1,
+            Err(err) => manual.push(format!("`{}`: {err}", registration.name)),
+        }
+    }
+    let mut note = String::new();
+    if updated > 0 {
+        note.push_str(&format!("; {updated} registration(s) now run the new name"));
+    }
+    if !manual.is_empty() {
+        note.push_str(&format!("; change by hand: {}", manual.join("; ")));
+    }
+    Ok(note)
 }
 
 /// Организация профиля для показа.
