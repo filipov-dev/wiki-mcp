@@ -95,6 +95,12 @@ temp directory, or a directory of the profile. The temp directory is allowed for
 and downloads; other programs share it, so keep nothing private there. Paths are checked after \
 resolving `..` and symbolic links, and existing files are never overwritten.
 
+Access is granted per MCP client (macOS and Linux): the client that starts the server is \
+detected, and until the owner grants it access in `wiki-mcp ui` (the Agents tab), the \
+server answers with a single tool, `access_status`. The connection is recorded in the \
+agent list of the profile. The agent's groups grant an access level and toolsets within \
+what the profile already allows.
+
 Logs go to stderr (stdout carries the MCP protocol). The level comes from the settings, \
 otherwise from RUST_LOG, otherwise `warn`.
 
@@ -138,7 +144,7 @@ async fn run_stdio(profile: &str) -> anyhow::Result<()> {
     let settings = repo.get_or_default(profile)?;
     init_logging(settings.log_level.as_deref())?;
     let approvals = approval::platform_store(EXE_STEM);
-    let setup = Setup::load(
+    let mut setup = Setup::load(
         profile,
         &settings,
         &repo,
@@ -147,6 +153,24 @@ async fn run_stdio(profile: &str) -> anyhow::Result<()> {
     )?;
     if let Some(warning) = &setup.warning {
         eprintln!("wiki-mcp: {warning}");
+    }
+    // Доступ агента: ворота или права его групп, в рамках одобренных прав профиля.
+    // На Windows опознания нет: ворота не ставятся, действуют права профиля.
+    #[cfg(unix)]
+    {
+        if let Some(gate) = resolve_agent_access(profile, &mut setup) {
+            tracing::info!(
+                profile,
+                agent = %gate.agent_key(),
+                "запуск без инструментов профиля: у агента нет выданных прав"
+            );
+            let running = gate
+                .serve(stdio())
+                .await
+                .context("MCP initialization over stdio failed")?;
+            running.waiting().await.context("MCP server task failed")?;
+            return Ok(());
+        }
     }
     tracing::info!(
         profile,
@@ -164,6 +188,95 @@ async fn run_stdio(profile: &str) -> anyhow::Result<()> {
         .context("MCP initialization over stdio failed")?;
     running.waiting().await.context("MCP server task failed")?;
     Ok(())
+}
+
+/// Определяет агента, записывает подключение и решает: ворота или права групп. Возвращает
+/// ворота для агента без связок; иначе сужает права сервера до объединённого содержимого
+/// групп агента (в рамках уже одобренных и настроенных прав профиля) и возвращает `None`.
+/// Хранилище связок не читается — ворота: сбой чтения не открывает доступ.
+#[cfg(unix)]
+fn resolve_agent_access(
+    profile: &str,
+    setup: &mut Setup,
+) -> Option<mcp_kit::access::gate::GateServer> {
+    use mcp_kit::access::agent;
+    use mcp_kit::access::bindings;
+
+    let identity = agent::detect();
+    let bound = match bindings::bound_groups(EXE_STEM, profile, &identity.key) {
+        Ok(bound) => bound,
+        Err(err) => {
+            eprintln!(
+                "wiki-mcp: {}",
+                bindings::load_bindings_warning(profile, &err)
+            );
+            Vec::new()
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|span| span.as_secs())
+        .unwrap_or(0);
+    let registry = crate::access::agent_registry();
+    if let Ok(registry) = &registry {
+        bindings::record_agent(registry, &identity, now);
+    }
+    if bound.is_empty() {
+        let warning = format!(
+            "the agent `{}` is not bound to a group for profile `{profile}`; the server starts \
+             with `access_status` only, the owner grants access in `wiki-mcp ui` (the Agents \
+             tab)",
+            identity.key
+        );
+        eprintln!("wiki-mcp: {warning}");
+        return Some(mcp_kit::access::gate::GateServer::new(
+            EXE_STEM,
+            wiki_mcp_core::SERVER_NAME,
+            env!("CARGO_PKG_VERSION"),
+            profile,
+            identity,
+        ));
+    }
+    let (rights, warnings) = match crate::access::effective(&bound) {
+        Ok(result) => result,
+        Err(err) => {
+            eprintln!("wiki-mcp: {err:#}");
+            (crate::access::GroupRights::minimal(), Vec::new())
+        }
+    };
+    for warning in &warnings {
+        eprintln!("wiki-mcp: {warning}");
+    }
+    // Группа выдаёт агенту права в рамках того, что владелец настроил и одобрил профилю:
+    // пересечение, не расширение.
+    let level = rights.level();
+    if level < setup.options.max_access {
+        setup.options.max_access = level;
+    }
+    if !rights.all_toolsets {
+        // `None` — наборы по умолчанию: пересечение считается с ними.
+        let enabled = setup.options.toolsets.clone().unwrap_or_else(|| {
+            wiki_mcp_core::default_toolsets()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        });
+        setup.options.toolsets = Some(
+            enabled
+                .into_iter()
+                .filter(|name| rights.toolsets.iter().any(|granted| granted == name))
+                .collect(),
+        );
+    }
+    tracing::info!(
+        profile,
+        agent = %identity.key,
+        groups = %bound.join(", "),
+        access = ?setup.options.max_access,
+        toolsets = ?setup.options.toolsets,
+        "права агента применены"
+    );
+    None
 }
 
 async fn run_http(path: &Path) -> anyhow::Result<()> {
