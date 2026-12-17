@@ -23,6 +23,10 @@ BIN_NAME="wiki-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.5.0 wiki-mcp-v0.5.0-macos-universal.tar.gz 3f17a39a83b4733a473661bea061577f995630e7ae613a10839fce2bb7431d83 https://github.com/filipov-dev/wiki-mcp/releases/download/v0.5.0/wiki-mcp-v0.5.0-macos-universal.tar.gz
+v0.5.0 wiki-mcp-v0.5.0-linux-x86_64.tar.gz 5b7966a8288cb70bd8c1f55e4b7b7c7b2782ed9278f82b0c944124bf0c1e946b https://github.com/filipov-dev/wiki-mcp/releases/download/v0.5.0/wiki-mcp-v0.5.0-linux-x86_64.tar.gz
+v0.5.0 wiki-mcp-v0.5.0-linux-aarch64.tar.gz 9184bf4c9ddd444067a7c11db3fe7c450ad679c9f595d0d8c02439e16a2eff51 https://github.com/filipov-dev/wiki-mcp/releases/download/v0.5.0/wiki-mcp-v0.5.0-linux-aarch64.tar.gz
+v0.5.0 SHA256SUMS - https://github.com/filipov-dev/wiki-mcp/releases/download/v0.5.0/SHA256SUMS
 v0.4.2 wiki-mcp-v0.4.2-macos-universal.tar.gz 29e509bff1a3df1474ed882a52590df9979a67a52031d7bb7c2ca59478542896 https://github.com/filipov-dev/wiki-mcp/releases/download/v0.4.2/wiki-mcp-v0.4.2-macos-universal.tar.gz
 v0.4.2 wiki-mcp-v0.4.2-linux-x86_64.tar.gz 3a3480a523a37aa026f353f0e1e559a232be3f9b3efc31736824055ffc99a494 https://github.com/filipov-dev/wiki-mcp/releases/download/v0.4.2/wiki-mcp-v0.4.2-linux-x86_64.tar.gz
 v0.4.2 wiki-mcp-v0.4.2-linux-aarch64.tar.gz 429541047d65b1b3b1a8ba884130ecdc83cdd37120467bc4b45ff0013b8ee259 https://github.com/filipov-dev/wiki-mcp/releases/download/v0.4.2/wiki-mcp-v0.4.2-linux-aarch64.tar.gz
