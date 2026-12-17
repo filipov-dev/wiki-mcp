@@ -14,7 +14,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 dirs = "7.0.0"
 # Тело запроса с файлом (одноразовый адрес загрузки) читается потоком: Stream -> AsyncRead.
 futures-util = { version = "0.3.34", default-features = false }
-mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.5.0" }
+mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.6.0" }
 # rustls без OpenSSL: бинарник собирается статически (musl).
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "http2"] }
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
