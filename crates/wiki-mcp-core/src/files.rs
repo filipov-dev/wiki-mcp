@@ -47,7 +47,7 @@ impl fmt::Display for FilePolicyError {
 impl std::error::Error for FilePolicyError {}
 
 /// Разрешённые корни для локальных файлов.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePolicy {
     /// Канонические пути корней без дубликатов.
     roots: Vec<PathBuf>,

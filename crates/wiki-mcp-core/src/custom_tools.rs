@@ -87,6 +87,21 @@ pub struct CustomTool {
     pub source: String,
 }
 
+/// Операция — статическая запись таблицы, сравнивается по указателю; остальные поля
+/// сравниваются по значению. Нужно для сравнения политик сервера при живом обновлении.
+impl PartialEq for CustomTool {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.operation, other.operation)
+            && self.name == other.name
+            && self.description == other.description
+            && self.fixed == other.fixed
+            && self.jq == other.jq
+            && self.source == other.source
+    }
+}
+
+impl Eq for CustomTool {}
+
 impl CustomTool {
     /// Проверяет определение. Ошибка называет файл и инструмент.
     pub fn compile(def: CustomToolDef, source: &str) -> Result<Self, String> {

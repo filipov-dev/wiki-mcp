@@ -46,10 +46,11 @@ Tabs of the selected profile:
               it is approved
   2 Settings  access, directories for local files, toolsets, custom tools files, request
               timeout, response limit and logs of the server
-  3 Groups    named groups of agent rights: the access level and the toolsets each group
-              grants
+  3 Groups    named groups of agent rights: the access level, the toolsets and the
+              excluded file paths each group grants
   4 Agents    the MCP clients that connected to the profile and the groups they may use;
-              registrations in Claude Code and Codex are shown below and can be repaired
+              binding changes reach the running server without a restart.
+              Registrations in Claude Code and Codex are shown below and can be repaired
   5 Account   the organization, the source of the token and the user of the token in Wiki
   6 Tools     the tools the profile gives the agent
 
