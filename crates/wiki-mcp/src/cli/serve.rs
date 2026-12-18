@@ -269,12 +269,24 @@ fn resolve_agent_access(
                 .collect(),
         );
     }
+    if !rights.exclude_paths.is_empty() {
+        // Пути сужаются поверх уже одобренных корней профиля: недоступные исключения
+        // пропускаются самой политикой с предупреждением.
+        setup.files = setup.files.with_denied(
+            &rights
+                .exclude_paths
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>(),
+        );
+    }
     tracing::info!(
         profile,
         agent = %identity.key,
         groups = %bound.join(", "),
         access = ?setup.options.max_access,
         toolsets = ?setup.options.toolsets,
+        excluded = rights.exclude_paths.len(),
         "права агента применены"
     );
     None

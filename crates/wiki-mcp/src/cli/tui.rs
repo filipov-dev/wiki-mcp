@@ -356,9 +356,9 @@ impl ServiceAdapter for WikiAdapter<'_> {
         delete_group_with(&registry, &rights, &agents, &self.repo, name)
     }
 
-    fn load_group(&self, name: &str) -> Result<Vec<GroupRow>, String> {
+    fn load_group(&self, profile: &str, name: &str) -> Result<Vec<GroupRow>, String> {
         let rights = groups_store()?;
-        load_group_with(&rights, name)
+        load_group_with(&rights, &self.settings_of(profile)?, name)
     }
 
     fn save_group(&self, name: &str, values: &[(String, String)]) -> Result<(), String> {
@@ -687,12 +687,29 @@ fn delete_group_with(
     rights_store.remove(name).map_err(|err| err.to_string())
 }
 
-/// Содержимое группы для вкладки Groups: уровень доступа и наборы инструментов. Группа
-/// без сохранённых прав показывает минимальные.
-fn load_group_with(rights_store: &dyn PolicyStore, name: &str) -> Result<Vec<GroupRow>, String> {
+/// Содержимое группы для вкладки Groups: уровень доступа (цикл), наборы инструментов
+/// и исключённые пути (чеклисты). Варианты путей — `allow_path` профиля: исключать
+/// имеет смысл только то, что профилю разрешено. Группа без сохранённых прав
+/// показывает минимальные.
+fn load_group_with(
+    rights_store: &dyn PolicyStore,
+    settings: &ProfileSettings,
+    name: &str,
+) -> Result<Vec<GroupRow>, String> {
     let rights = crate::access::load_rights_with(rights_store, name)
         .map_err(|err| format!("{err:#}"))?
         .unwrap_or_else(crate::access::GroupRights::minimal);
+    let mut toolset_choices = vec!["all".to_owned()];
+    toolset_choices.extend(
+        wiki_mcp_core::available_toolsets()
+            .into_iter()
+            .map(|toolset| toolset.slug.to_owned()),
+    );
+    let path_choices: Vec<String> = settings
+        .allow_path
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
     Ok(vec![
         GroupRow {
             key: "level".into(),
@@ -701,6 +718,7 @@ fn load_group_with(rights_store: &dyn PolicyStore, name: &str) -> Result<Vec<Gro
                 .into_iter()
                 .map(String::from)
                 .collect(),
+            multi: false,
         },
         GroupRow {
             key: "toolsets".into(),
@@ -709,12 +727,20 @@ fn load_group_with(rights_store: &dyn PolicyStore, name: &str) -> Result<Vec<Gro
             } else {
                 rights.toolsets.join(",")
             },
-            choices: Vec::new(),
+            choices: toolset_choices,
+            multi: true,
+        },
+        GroupRow {
+            key: "exclude paths".into(),
+            value: rights.exclude_paths.join(","),
+            choices: path_choices,
+            multi: true,
         },
     ])
 }
 
-/// Сохраняет содержимое группы: уровень и наборы инструментов из строк вкладки.
+/// Сохраняет содержимое группы: уровень, наборы инструментов и исключённые пути
+/// из строк вкладки.
 ///
 /// Запись идёт напрямую в хранилище ([`PolicyStore::save`]) без запроса владельцу:
 /// содержимое группы сохраняет владелец в своём TUI — это его руки, presence не нужен.
@@ -728,10 +754,12 @@ fn save_group_with(
     groups::validate_group_name(name).map_err(|err| format!("{err:#}"))?;
     let mut level = None;
     let mut toolsets = String::new();
+    let mut exclude_paths = String::new();
     for (key, value) in values {
         match key.as_str() {
             "level" => level = Some(value.clone()),
             "toolsets" => toolsets = value.clone(),
+            "exclude paths" => exclude_paths = value.clone(),
             _ => {}
         }
     }
@@ -749,10 +777,26 @@ fn save_group_with(
             normalize_toolsets(&names).map_err(|err| format!("the group `{name}`: {err}"))?;
         (false, toolsets)
     };
+    let mut paths = Vec::new();
+    for path in exclude_paths.split(',') {
+        let path = path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        if !Path::new(path).is_absolute() {
+            return Err(format!(
+                "the group `{name}`: excluded path `{path}` must be absolute"
+            ));
+        }
+        paths.push(path.to_owned());
+    }
+    paths.sort();
+    paths.dedup();
     let rights = crate::access::GroupRights {
         level,
         all_toolsets,
         toolsets,
+        exclude_paths: paths,
     };
     let raw = serde_json::to_string(&rights).map_err(|err| err.to_string())?;
     rights_store.save(name, &raw).map_err(|err| err.to_string())
@@ -1056,15 +1100,29 @@ mod tests {
     #[test]
     fn group_contents_round_trip_through_the_rows() {
         let rights = MemoryPolicyStore::default();
+        let settings = ProfileSettings {
+            allow_path: vec![
+                PathBuf::from("/home/user/docs"),
+                PathBuf::from("/tmp/inbox"),
+            ],
+            ..ProfileSettings::default()
+        };
 
-        // Группа без содержимого показывает минимальные строки.
-        let rows = load_group_with(&rights, "news").unwrap();
+        // Группа без содержимого показывает минимальные строки; toolsets и пути —
+        // мультивыбор по допустимым значениям.
+        let rows = load_group_with(&rights, &settings, "news").unwrap();
         assert_eq!(rows[0].key, "level");
         assert_eq!(rows[0].value, "read");
         assert_eq!(rows[0].choices, ["read", "write", "destructive"]);
         assert_eq!(rows[1].key, "toolsets");
         assert_eq!(rows[1].value, "");
-        assert!(rows[1].choices.is_empty());
+        assert!(rows[1].multi);
+        assert_eq!(rows[1].choices[0], "all");
+        assert!(rows[1].choices.contains(&"pages".to_owned()));
+        assert_eq!(rows[2].key, "exclude paths");
+        assert_eq!(rows[2].value, "");
+        assert!(rows[2].multi);
+        assert_eq!(rows[2].choices, ["/home/user/docs", "/tmp/inbox"]);
 
         // Уровень и «все наборы».
         save_group_with(
@@ -1076,7 +1134,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let rows = load_group_with(&rights, "news").unwrap();
+        let rows = load_group_with(&rights, &settings, "news").unwrap();
         assert_eq!(rows[0].value, "write");
         assert_eq!(rows[1].value, "all");
         let saved = crate::access::load_rights_with(&rights, "news")
@@ -1094,8 +1152,43 @@ mod tests {
             ],
         )
         .unwrap();
-        let rows = load_group_with(&rights, "news").unwrap();
+        let rows = load_group_with(&rights, &settings, "news").unwrap();
         assert_eq!(rows[1].value, "pages,grids");
+
+        // Исключённые пути: абсолютность обязательна, повтор убирается.
+        save_group_with(
+            &rights,
+            "news",
+            &[
+                ("level".to_owned(), "destructive".to_owned()),
+                ("toolsets".to_owned(), "pages,grids".to_owned()),
+                (
+                    "exclude paths".to_owned(),
+                    " /home/user/docs/secret, /home/user/docs ".to_owned(),
+                ),
+            ],
+        )
+        .unwrap();
+        let saved = crate::access::load_rights_with(&rights, "news")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.exclude_paths,
+            ["/home/user/docs", "/home/user/docs/secret"]
+        );
+        assert!(
+            save_group_with(
+                &rights,
+                "news",
+                &[
+                    ("level".to_owned(), "read".to_owned()),
+                    ("exclude paths".to_owned(), "relative/path".to_owned())
+                ],
+            )
+            .is_err()
+        );
+        let rows = load_group_with(&rights, &settings, "news").unwrap();
+        assert_eq!(rows[2].value, "/home/user/docs,/home/user/docs/secret");
 
         // Неверные значения не сохраняются.
         assert!(

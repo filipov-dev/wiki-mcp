@@ -17,12 +17,13 @@ use wiki_api::AccessLevel;
 
 use crate::clients::EXE_STEM;
 
-/// Права, которые группа выдаёт агенту: уровень доступа и включённые наборы
-/// инструментов.
+/// Права, которые группа выдаёт агенту: уровень доступа, включённые наборы
+/// инструментов и исключённые пути файлов.
 ///
 /// Тулсеты хранятся уже нормализованными (без `all`), [`GroupRights::all_toolsets`] —
 /// явное «все наборы»: иначе сохранённая группа молча расползалась бы при добавлении
-/// новых наборов в сервер.
+/// новых наборов в сервер. Пути — абсолютные; у агента скрыты пути, исключённые
+/// хотя бы одной его группой, из уже одобренных путей профиля.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupRights {
     /// Уровень доступа: `read`, `write` или `destructive` ([`AccessLevel::as_str`]).
@@ -33,6 +34,9 @@ pub struct GroupRights {
     /// Имена наборов (slug); пусто и без `all_toolsets` — поиск и API по требованию.
     #[serde(default)]
     pub toolsets: Vec<String>,
+    /// Исключённые пути файлов (абсолютные): сужают `allow_path` профиля для агента.
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
 }
 
 impl GroupRights {
@@ -43,6 +47,7 @@ impl GroupRights {
             level: AccessLevel::Read.as_str().to_owned(),
             all_toolsets: false,
             toolsets: Vec::new(),
+            exclude_paths: Vec::new(),
         }
     }
 
@@ -55,7 +60,8 @@ impl GroupRights {
         }
     }
 
-    /// Объединяет права групп: уровень — максимум, наборы — объединение. Неизвестные
+    /// Объединяет права групп: уровень — максимум, наборы и исключённые пути —
+    /// объединение (путь скрыт, если его исключает любая группа агента). Неизвестные
     /// имена наборов и уровней не останавливают сервер: минимум с предупреждением.
     fn union(this: Option<Self>, other: Option<Self>) -> Self {
         match (this, other) {
@@ -63,10 +69,13 @@ impl GroupRights {
                 let wider = if a.level() >= b.level() { &a } else { &b };
                 let mut toolsets: BTreeSet<String> = a.toolsets.iter().cloned().collect();
                 toolsets.extend(b.toolsets.iter().cloned());
+                let mut exclude_paths: BTreeSet<String> = a.exclude_paths.iter().cloned().collect();
+                exclude_paths.extend(b.exclude_paths.iter().cloned());
                 Self {
                     level: wider.level.to_owned(),
                     all_toolsets: a.all_toolsets || b.all_toolsets,
                     toolsets: toolsets.into_iter().collect(),
+                    exclude_paths: exclude_paths.into_iter().collect(),
                 }
             }
             (Some(a), None) | (None, Some(a)) => a,
@@ -166,6 +175,7 @@ mod tests {
             level: level.to_owned(),
             all_toolsets: false,
             toolsets: toolsets.iter().map(|name| (*name).to_owned()).collect(),
+            exclude_paths: Vec::new(),
         }
     }
 
@@ -187,7 +197,27 @@ mod tests {
                 level: "read".into(),
                 all_toolsets: false,
                 toolsets: Vec::new(),
+                exclude_paths: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn union_collects_exclusions_from_any_group() {
+        let mut a = rights("destructive", &["pages"]);
+        a.exclude_paths = vec!["/home/user/secret".into()];
+        let mut b = rights("write", &["grids"]);
+        b.exclude_paths = vec!["/home/user/private".into()];
+        let merged = GroupRights::union(Some(a), Some(b));
+        // Путь скрыт, если его исключает любая группа агента.
+        assert_eq!(
+            merged.exclude_paths,
+            ["/home/user/private", "/home/user/secret"]
+        );
+        // Минимум ничего не исключает и не отменяет чужих исключений.
+        assert_eq!(
+            GroupRights::union(Some(merged), Some(GroupRights::minimal())).exclude_paths,
+            ["/home/user/private", "/home/user/secret"]
         );
     }
 
