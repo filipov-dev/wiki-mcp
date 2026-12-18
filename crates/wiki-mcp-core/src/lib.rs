@@ -97,6 +97,19 @@ pub struct ServerOptions {
     pub profile: Option<String>,
 }
 
+/// `jq` в сравнении не участвует: способ исполнения фильтров выбирает транспорт,
+/// а не настройки профиля.
+impl PartialEq for ServerOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.max_access == other.max_access
+            && self.toolsets == other.toolsets
+            && self.dynamic_toolsets == other.dynamic_toolsets
+            && self.custom_tools == other.custom_tools
+            && self.local_machine == other.local_machine
+            && self.profile == other.profile
+    }
+}
+
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
