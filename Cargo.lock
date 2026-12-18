@@ -1908,8 +1908,8 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-kit"
-version = "0.7.0"
-source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.7.0#9f47882dd3f6c0015d9441c7addc1e82dcb618ea"
+version = "0.8.0"
+source = "git+https://github.com/filipov-dev/mcp-kit.git?tag=v0.8.0#f7512d9195d4197d049dce2bb8f25d45c354d6a3"
 dependencies = [
  "anyhow",
  "clap",

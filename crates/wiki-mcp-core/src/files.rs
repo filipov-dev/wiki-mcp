@@ -51,6 +51,9 @@ impl std::error::Error for FilePolicyError {}
 pub struct FilePolicy {
     /// Канонические пути корней без дубликатов.
     roots: Vec<PathBuf>,
+    /// Канонические исключённые пути: что внутри них — запрещено, даже если внутри
+    /// корня (сужение прав группы агента поверх корней профиля).
+    denied: Vec<PathBuf>,
     /// Каталог, относительно которого разрешаются относительные пути.
     base_dir: Option<PathBuf>,
     /// Локальные файлы выключены (HTTP-режим): любой путь отклоняется.
@@ -97,6 +100,7 @@ impl FilePolicy {
     pub fn new(roots: &[PathBuf]) -> Result<Self, FilePolicyError> {
         let mut policy = Self {
             roots: Vec::new(),
+            denied: Vec::new(),
             base_dir: None,
             disabled: false,
         };
@@ -122,6 +126,7 @@ impl FilePolicy {
     pub fn disabled() -> Self {
         Self {
             roots: Vec::new(),
+            denied: Vec::new(),
             base_dir: None,
             disabled: true,
         }
@@ -141,6 +146,28 @@ impl FilePolicy {
     /// Канонические разрешённые корни.
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
+    }
+
+    /// Тот же доступ, но с исключёнными путями: что внутри них — запрещено, даже если
+    /// внутри разрешённого корня. Несуществующие и недоступные пути пропускаются
+    /// с предупреждением: группа могла исключить каталог, которого больше нет.
+    pub fn with_denied(&self, paths: &[PathBuf]) -> Self {
+        let mut policy = self.clone();
+        for path in paths {
+            match path.canonicalize() {
+                Ok(canonical) => {
+                    if !policy.denied.contains(&canonical) {
+                        policy.denied.push(canonical);
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "исключённый путь группы недоступен и пропущен"
+                ),
+            }
+        }
+        policy
     }
 
     fn push_root(&mut self, root: PathBuf) {
@@ -219,14 +246,25 @@ impl FilePolicy {
     }
 
     fn ensure_inside(&self, original: &str, canonical: &Path) -> Result<(), FilePolicyError> {
-        if self.roots.iter().any(|root| canonical.starts_with(root)) {
-            return Ok(());
+        if !self.roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err(FilePolicyError(format!(
+                "`{original}` is outside the allowed directories ({}); the user can allow more \
+                 directories for the server's profile (`allow_path`, `wiki-mcp ui`)",
+                self.describe_roots()
+            )));
         }
-        Err(FilePolicyError(format!(
-            "`{original}` is outside the allowed directories ({}); the user can allow more \
-             directories for the server's profile (`allow_path`, `wiki-mcp ui`)",
-            self.describe_roots()
-        )))
+        if let Some(denied) = self
+            .denied
+            .iter()
+            .find(|denied| canonical.starts_with(*denied))
+        {
+            return Err(FilePolicyError(format!(
+                "`{original}` is inside the excluded directory ({}); the groups of this agent \
+                 exclude it",
+                denied.display()
+            )));
+        }
+        Ok(())
     }
 
     fn io_error(&self, path: &str, err: &io::Error) -> FilePolicyError {
@@ -396,6 +434,25 @@ mod tests {
         let policy = FilePolicy::new(std::slice::from_ref(&f.root)).unwrap();
         let err = policy.check_read("sub/file.txt").unwrap_err();
         assert!(err.0.contains("not an absolute path"), "{err}");
+    }
+
+    #[test]
+    fn excluded_paths_deny_even_inside_a_root() {
+        let f = fixture();
+        let excluded = f.root.join("sub");
+        let policy = f.policy.with_denied(std::slice::from_ref(&excluded));
+        let inside = s(&f.root.join("sub/file.txt"));
+        let err = policy.check_read(&inside).unwrap_err();
+        assert!(err.0.contains("excluded directory"), "{err}");
+        assert!(err.0.contains("groups of this agent"), "{err}");
+        // Остальные пути корня работают.
+        let other = f.root.join("other.txt");
+        fs::write(&other, "ok").unwrap();
+        policy.check_read(&s(&other)).unwrap();
+        policy.check_write(&s(&f.root.join("new.bin"))).unwrap();
+        // Недоступное исключение пропускается без ошибки.
+        let clean = f.policy.with_denied(&[f.root.join("missing-dir")]);
+        clean.check_read(&inside).unwrap();
     }
 
     #[test]
