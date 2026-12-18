@@ -28,7 +28,9 @@ use mcp_kit::settings::{ProfileConfig, SettingsSpec, ToolsetChoice};
 use mcp_kit::tui::{self, Field, GroupRow, GroupTab, ProfileView, ServiceAdapter};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
-use wiki_api::auth::{KEYRING_SERVICE, KeyringStore, TokenStore, service_account_key_account};
+use wiki_api::auth::{
+    AuthError, KEYRING_SERVICE, KeyringStore, TokenStore, service_account_key_account,
+};
 use wiki_mcp_core::{available_toolsets, normalize_toolsets};
 
 use crate::cli::serve::{Setup, local_options};
@@ -298,6 +300,10 @@ impl ServiceAdapter for WikiAdapter<'_> {
         rename_profile(self, old, new)
     }
 
+    fn delete_profile(&self, name: &str) -> Result<String, String> {
+        delete_profile(self, name)
+    }
+
     fn agents(&self, profile: &str) -> Result<Vec<bindings::AgentEntry>, String> {
         let registry = crate::access::agent_registry().map_err(|err| format!("{err:#}"))?;
         let store = agents_store()?;
@@ -462,6 +468,84 @@ fn rename_profile(adapter: &WikiAdapter<'_>, old: &str, new: &str) -> Result<Str
         note.push_str(&format!("; change by hand: {}", manual.join("; ")));
     }
     Ok(note)
+}
+
+/// Удаление профиля: одобренные права, токен и ключ сервисного аккаунта, связки
+/// агентов (`wiki-mcp.agents`), запись `profiles.toml`. Одобрения удаляются первыми
+/// ([`approval::forget_with`]): сбой не оставляет профиль без прав с живыми секретами,
+/// повтор безопасен. Регистрации в клиентах не трогаются: записи, всё ещё указывающие
+/// на профиль, перечисляются в ответе.
+fn delete_profile(adapter: &WikiAdapter<'_>, name: &str) -> Result<String, String> {
+    let bindings_store =
+        bindings::forget_store(crate::clients::EXE_STEM).map_err(|err| format!("{err:#}"))?;
+    delete_profile_with(adapter, &bindings_store, name)
+}
+
+/// [`delete_profile`] с явным хранилищем связок: для тестов с подменным хранилищем.
+fn delete_profile_with(
+    adapter: &WikiAdapter<'_>,
+    bindings_store: &dyn PolicyStore,
+    name: &str,
+) -> Result<String, String> {
+    let settings = match adapter.repo.get(name).map_err(|err| format!("{err:#}"))? {
+        Some(settings) => settings,
+        None => return Err(format!("profile `{name}` is not in profiles.toml")),
+    };
+    let source = settings.refreshing_source();
+    mcp_kit::approval::forget_with(adapter.approvals, name, || {
+        delete_secrets(&*adapter.tokens, name, source)?;
+        bindings_store
+            .remove(name)
+            .map_err(|err| anyhow!("agent bindings of profile `{name}`: {err:#}"))?;
+        adapter
+            .repo
+            .remove(name)
+            .map_err(|err| anyhow!("{err:#}"))?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .map_err(|err| format!("{err:#}"))?;
+
+    // Регистрации в клиентах: только перечисляем, конфиги агента не правим.
+    let cwd = std::env::current_dir().ok();
+    let found = registrations::find(
+        &registrations::ConfigPaths::discover(cwd.as_deref()),
+        &adapter.identity(),
+    );
+    let still: Vec<&str> = found
+        .registrations
+        .iter()
+        .filter(|registration| registration.serve.profile == name)
+        .map(|registration| registration.name.as_str())
+        .collect();
+    if still.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!(
+            "; remove the registration(s) {} in the client(s) by hand",
+            still.join(", ")
+        ))
+    }
+}
+
+/// Секреты профиля: токен и ключ сервисного аккаунта. Отсутствие — не ошибка
+/// (повтор после сбоя и профили без секретов); недоступность хранилища — ошибка,
+/// кроме источников, которые его не используют (как в `logout`).
+fn delete_secrets(
+    store: &dyn TokenStore,
+    profile: &str,
+    source: Option<IamSourceKind>,
+) -> anyhow::Result<()> {
+    match store.delete(profile) {
+        Ok(()) | Err(AuthError::NotFound { .. }) => {}
+        Err(AuthError::Unavailable(_)) if source == Some(IamSourceKind::Yc) => {}
+        Err(err) => return Err(err.into()),
+    }
+    match store.delete_service_account_key(profile) {
+        Ok(()) | Err(AuthError::KeyNotFound { .. }) => {}
+        Err(AuthError::Unavailable(_)) if source != Some(IamSourceKind::ServiceAccountKey) => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
 }
 
 /// Организация профиля для показа.
@@ -1093,6 +1177,57 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn delete_profile_removes_secrets_bindings_and_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = MemoryStore::new();
+        tokens.set("work", &ApiToken::new("ui-test-token")).unwrap();
+        let adapter = adapter(dir.path(), &tokens);
+        adapter.repo.upsert("work", work_settings()).unwrap();
+
+        // Связка агента на удаляемом профиле — снимается вместе с профилем.
+        let groups = GroupRegistry::in_dir(dir.path().join("groups"));
+        groups.add("news", 1).unwrap();
+        let agents = MemoryPolicyStore::default();
+        save_agent_groups_with(
+            &agents,
+            &groups,
+            None,
+            "work",
+            "claude",
+            &["news".to_owned()],
+        )
+        .unwrap();
+
+        let note = delete_profile_with(&adapter, &agents, "work").unwrap();
+        assert!(
+            matches!(
+                tokens.get("work"),
+                Err(wiki_api::auth::AuthError::NotFound { .. })
+            ),
+            "the token must be deleted"
+        );
+        assert!(
+            mcp_kit::access::bindings::load_bindings_with(&agents, "work")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(adapter.repo.get("work").unwrap().is_none());
+        // Примечание зависит от конфигураций клиентов машины — только тип.
+        let _: String = note;
+
+        // Профиль без секретов удаляется тоже (повтор и пустой профиль безопасны).
+        adapter
+            .repo
+            .upsert("empty", ProfileSettings::default())
+            .unwrap();
+        delete_profile(&adapter, "empty").unwrap();
+
+        // Несуществующий профиль — ошибка.
+        let err = delete_profile(&adapter, "nope").unwrap_err();
+        assert!(err.contains("not in profiles.toml"), "{err}");
     }
 
     fn adapter<'a>(dir: &Path, tokens: &'a MemoryStore) -> WikiAdapter<'a> {
