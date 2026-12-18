@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, anyhow};
 use mcp_kit::access::groups::policy_store;
-use mcp_kit::approval::policy::PolicyStore as _;
 use serde::{Deserialize, Serialize};
 use wiki_api::AccessLevel;
 
@@ -83,7 +82,16 @@ fn store() -> anyhow::Result<mcp_kit::approval::policy::KeyringPolicyStore> {
 
 /// Содержимое группы из хранилища; `None` — правил группы нет (группа пустая).
 pub fn load_rights(name: &str) -> anyhow::Result<Option<GroupRights>> {
-    let raw = store()?.load(name).map_err(|err| {
+    let store = store()?;
+    load_rights_with(&store, name)
+}
+
+/// [`load_rights`] из явного хранилища: для TUI с подменным хранилищем в тестах.
+pub fn load_rights_with(
+    store: &dyn mcp_kit::approval::policy::PolicyStore,
+    name: &str,
+) -> anyhow::Result<Option<GroupRights>> {
+    let raw = store.load(name).map_err(|err| {
         anyhow!("cannot read the approved rights of group `{name}` from the system keychain: {err}")
     })?;
     let Some(raw) = raw else {
@@ -92,6 +100,13 @@ pub fn load_rights(name: &str) -> anyhow::Result<Option<GroupRights>> {
     serde_json::from_str(&raw)
         .map(Some)
         .with_context(|| format!("the approved rights of group `{name}` cannot be parsed"))
+}
+
+/// Реестр групп (`groups.toml`) в каталоге конфигурации.
+pub fn group_registry() -> anyhow::Result<mcp_kit::access::groups::GroupRegistry> {
+    Ok(mcp_kit::access::groups::GroupRegistry::in_dir(
+        crate::profiles::config_dir()?,
+    ))
 }
 
 /// Объединённые права групп `names` и предупреждения (пустая группа, неизвестные имена
