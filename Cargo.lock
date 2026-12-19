@@ -1908,8 +1908,8 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-kit"
-version = "0.5.0"
-source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.5.0#f43a69c0b4ca6162c0ab316f7d393ec428d450ac"
+version = "0.8.0"
+source = "git+https://github.com/filipov-dev/mcp-kit.git?tag=v0.8.0#f7512d9195d4197d049dce2bb8f25d45c354d6a3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3825,7 +3825,7 @@ dependencies = [
 
 [[package]]
 name = "wiki-api"
-version = "0.5.0"
+version = "0.8.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "wiki-mcp"
-version = "0.5.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3875,7 +3875,7 @@ dependencies = [
 
 [[package]]
 name = "wiki-mcp-core"
-version = "0.5.0"
+version = "0.8.1"
 dependencies = [
  "getrandom 0.4.3",
  "hmac",

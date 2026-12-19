@@ -111,30 +111,88 @@ pub struct WikiServer {
 struct Inner {
     client: ApiClient,
     tokens: TokenSource,
-    options: ServerOptions,
-    files: FilePolicy,
-    /// Реестр при запуске; с него начинается каждая сессия.
-    initial: Arc<ToolRegistry>,
-    instructions: String,
+    /// Политика при запуске; с неё начинается каждая сессия.
+    initial: Arc<Policy>,
     /// Одноразовые адреса загрузки HTTP-транспорта; `None` — их нет (stdio, тесты ядра).
     uploads: Option<Arc<UploadUrls>>,
+}
+
+/// Живые правила сервера одним снимком: реестр инструментов, настройки и файловая
+/// политика. Пересобирается из настроек профиля и прав групп ([`Policy::new`]),
+/// заменяется на лету ([`WikiServer::apply_policy`]).
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub registry: Arc<ToolRegistry>,
+    pub options: ServerOptions,
+    pub files: FilePolicy,
+    pub instructions: String,
+}
+
+impl Policy {
+    /// Собирает политику: реестр инструментов и инструкции пересчитываются из настроек.
+    /// Ошибка — неизвестный набор в `options.toolsets` или конфликт имён пользовательских
+    /// инструментов.
+    pub fn new(options: ServerOptions, files: FilePolicy) -> Result<Self, String> {
+        let registry = Arc::new(ToolRegistry::new(&options)?);
+        let instructions = server_instructions(&options, &registry, &files);
+        Ok(Self {
+            registry,
+            options,
+            files,
+            instructions,
+        })
+    }
 }
 
 /// Изменяемое состояние одной MCP-сессии.
 #[derive(Debug)]
 struct Session {
+    /// Живые правила: реестр, настройки и файлы. Меняется [`WikiServer::apply_policy`].
+    policy: RwLock<Arc<Policy>>,
+    /// Реестр сессии: базис политики с наборами, включёнными агентом на лету.
     registry: RwLock<Arc<ToolRegistry>>,
+    /// Наборы, включённые агентом (`enable_toolset`/`disable_toolset`); `None` — агент
+    /// не трогал, действует базис политики. Хранится отдельно, чтобы обновление политики
+    /// не отменяло выбор агента и наоборот.
+    enabled: std::sync::Mutex<Option<Vec<String>>>,
     /// Счётчик изменений списка инструментов: по нему подписки `subscriptions/listen` узнают,
     /// что пора отправить `notifications/tools/list_changed`.
     changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl Session {
-    fn new(registry: Arc<ToolRegistry>) -> Self {
+    fn new(policy: Arc<Policy>) -> Self {
+        let registry = policy.registry.clone();
         Self {
+            policy: RwLock::new(policy),
             registry: RwLock::new(registry),
+            enabled: std::sync::Mutex::new(None),
             changes: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    /// Наборы, включённые агентом на лету; `None` — не трогал.
+    fn enabled(&self) -> Option<Vec<String>> {
+        self.enabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_enabled(&self, enabled: Option<Vec<String>>) {
+        *self
+            .enabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
+    }
+
+    /// Снимок живых правил.
+    fn policy(&self) -> Arc<Policy> {
+        // Отравленная блокировка не мешает: внутри только `Arc`, его замена атомарна.
+        self.policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn registry(&self) -> Arc<ToolRegistry> {
@@ -173,22 +231,18 @@ impl WikiServer {
         files: FilePolicy,
         tokens: TokenSource,
     ) -> Result<Self, String> {
-        let files = if options.local_machine {
-            files
+        let policy = if options.local_machine {
+            Policy::new(options, files)?
         } else {
-            FilePolicy::disabled()
+            Policy::new(options, FilePolicy::disabled())?
         };
-        let registry = Arc::new(ToolRegistry::new(&options)?);
-        let instructions = server_instructions(&options, &registry, &files);
+        let policy = Arc::new(policy);
         Ok(Self {
-            session: Arc::new(Session::new(registry.clone())),
+            session: Arc::new(Session::new(policy.clone())),
             inner: Arc::new(Inner {
                 client,
                 tokens,
-                options,
-                files,
-                initial: registry,
-                instructions,
+                initial: policy,
                 uploads: None,
             }),
         })
@@ -220,17 +274,58 @@ impl WikiServer {
         self.session.registry()
     }
 
-    pub fn instructions(&self) -> &str {
-        &self.inner.instructions
+    /// Снимок живых правил сервера.
+    pub fn policy(&self) -> Arc<Policy> {
+        self.session.policy()
     }
 
-    pub fn options(&self) -> &ServerOptions {
-        &self.inner.options
+    /// Инструкции сервера из снимка живых правил.
+    pub fn instructions(&self) -> String {
+        self.policy().instructions.clone()
     }
 
-    /// Политика локальных файлов сервера.
-    pub fn files(&self) -> &FilePolicy {
-        &self.inner.files
+    /// Настройки сервера из снимка живых правил.
+    pub fn options(&self) -> ServerOptions {
+        self.policy().options.clone()
+    }
+
+    /// Политика локальных файлов из снимка живых правил.
+    pub fn files(&self) -> FilePolicy {
+        self.policy().files.clone()
+    }
+
+    /// Заменяет живые правила сервера: реестр, настройки и файловую политику.
+    ///
+    /// Вызывающая сторона сама читает настройки профиля, одобренные права и права групп
+    /// агента (serve пересчитывает их фоновой задачей); здесь только применение. Наборы,
+    /// включённые агентом на лету (`enable_toolset`), переживают замену. Смена поколений
+    /// доходит до клиента как `notifications/tools/list_changed` — при следующем вызове
+    /// инструмента или в подписке `subscriptions/listen`.
+    pub fn apply_policy(&self, options: ServerOptions, files: FilePolicy) -> Result<(), String> {
+        let mut policy = if options.local_machine {
+            Policy::new(options, files)?
+        } else {
+            Policy::new(options, FilePolicy::disabled())?
+        };
+        if let Some(enabled) = self.session.enabled() {
+            // Сессия сохраняет наборы, включённые агентом на лету.
+            policy.registry = Arc::new(policy.registry.with_toolsets(&enabled)?);
+        }
+        let registry = policy.registry.clone();
+        *self
+            .session
+            .policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(policy);
+        *self
+            .session
+            .registry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = registry;
+        self.session
+            .changes
+            .send_modify(|generation| *generation += 1);
+        Ok(())
     }
 
     /// Вызов инструмента без транспорта. Ошибки возвращаются как `isError: true`;
@@ -248,6 +343,8 @@ impl WikiServer {
         args: JsonObject,
         extensions: &Extensions,
     ) -> Result<CallToolResult, ErrorData> {
+        // Снимок живых правил на время вызова: смена политики действует со следующего.
+        let policy = self.session.policy();
         let registry = self.registry();
         let Some(tool) = registry.get(name) else {
             // Известный, но выключенный инструмент: агенту объясняем, что его включает.
@@ -281,7 +378,7 @@ impl WikiServer {
             Err(err) => return Ok(failure(&err)),
         };
         let result = match tool.kind {
-            ToolKind::Operation(op) => self.call_operation(&client, op, args).await,
+            ToolKind::Operation(op) => self.call_operation(&policy, &client, op, args).await,
             ToolKind::Composite(Composite::CreateUploadUrl) => {
                 tracing::debug!(tool = name, "одноразовый адрес загрузки");
                 match self.request_auth(extensions) {
@@ -289,7 +386,7 @@ impl WikiServer {
                         upload_url::run(
                             self.inner.uploads.as_deref(),
                             &client,
-                            &self.inner.files,
+                            &policy.files,
                             &auth,
                             &args,
                             extensions,
@@ -301,12 +398,12 @@ impl WikiServer {
             }
             ToolKind::Composite(composite) => {
                 tracing::debug!(tool = name, "составной инструмент");
-                composite.call(&client, &self.inner.files, &args).await
+                composite.call(&client, &policy.files, &args).await
             }
-            ToolKind::ApiRequest => self.call_api_request(&client, args).await,
+            ToolKind::ApiRequest => self.call_api_request(&policy, &client, args).await,
             // Пользовательские инструменты идут с клиентом этого вызова: в HTTP-режиме —
             // с токеном текущего запроса.
-            ToolKind::Custom(index) => self.call_custom(&client, index, args).await,
+            ToolKind::Custom(index) => self.call_custom(&policy, &client, index, args).await,
             ToolKind::ApiSearch
             | ToolKind::ListToolsets
             | ToolKind::EnableToolset
@@ -340,13 +437,15 @@ impl WikiServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let toggled = dynamic_toolsets::toggle(&guard, args, enable)?;
         if let Some(next) = toggled.registry {
+            let enabled = next.enabled_toolsets().to_vec();
             tracing::info!(
-                toolsets = ?next.enabled_toolsets(),
+                toolsets = ?enabled,
                 tools = next.len(),
                 "наборы инструментов изменены"
             );
             *guard = Arc::new(next);
             drop(guard);
+            self.session.set_enabled(Some(enabled));
             self.session
                 .changes
                 .send_modify(|generation| *generation += 1);
@@ -419,7 +518,8 @@ impl WikiServer {
         reader: &mut (dyn AsyncRead + Unpin + Send),
     ) -> Result<String, StreamUploadError> {
         let client = self.client_with(auth).map_err(StreamUploadError::from)?;
-        match run_stream(&client, &self.inner.files, target, reader).await {
+        let files = self.files();
+        match run_stream(&client, &files, target, reader).await {
             Ok(value) => Ok(client.scrub_token(value.to_string())),
             Err(err) => Err(StreamUploadError {
                 failure: err.failure,
@@ -430,6 +530,7 @@ impl WikiServer {
 
     async fn call_operation(
         &self,
+        policy: &Policy,
         client: &ApiClient,
         op: &'static OperationDef,
         mut args: JsonObject,
@@ -441,32 +542,33 @@ impl WikiServer {
         } else {
             None
         };
-        self.run_operation(client, op, args, jq).await
+        self.run_operation(policy, client, op, args, jq).await
     }
 
     /// Запрос операции `op` с уже проверенным фильтром.
     async fn run_operation(
         &self,
+        policy: &Policy,
         client: &ApiClient,
         op: &'static OperationDef,
         args: JsonObject,
         jq: Option<JqFilter>,
     ) -> Result<String, ToolError> {
-        let request = build_request(op, &args, &self.inner.files)?;
+        let request = build_request(op, &args, &policy.files)?;
         tracing::debug!(tool = op.tool_name, path = %request.path, "вызов операции Wiki API");
-        execute(client, request, jq.as_ref(), &self.inner.options.jq).await
+        execute(client, request, jq.as_ref(), &policy.options.jq).await
     }
 
     /// `api_request`: уровень доступа и файлы проверяет [`prepare`], дальше — тот же путь,
     /// что у сгенерированных инструментов.
     async fn call_api_request(
         &self,
+        policy: &Policy,
         client: &ApiClient,
         mut args: JsonObject,
     ) -> Result<String, ToolError> {
-        let inner = &self.inner;
         let jq = take_jq(&mut args)?;
-        let prepared = prepare(&args, inner.options.max_access, &inner.files)?;
+        let prepared = prepare(&args, policy.options.max_access, &policy.files)?;
         tracing::debug!(
             method = prepared.request.method.as_str(),
             path = %prepared.request.path,
@@ -479,7 +581,7 @@ impl WikiServer {
                 "`jq` cannot be combined with `save_to`: a downloaded file is not filtered",
             ));
         }
-        execute(client, prepared.request, jq.as_ref(), &inner.options.jq).await
+        execute(client, prepared.request, jq.as_ref(), &policy.options.jq).await
     }
 
     /// Пользовательский инструмент: фиксированные аргументы добавляются к аргументам агента,
@@ -487,16 +589,18 @@ impl WikiServer {
     /// Уровень доступа операции проверен при регистрации.
     async fn call_custom(
         &self,
+        policy: &Policy,
         client: &ApiClient,
         index: usize,
         args: JsonObject,
     ) -> Result<String, ToolError> {
-        let Some(tool) = self.inner.options.custom_tools.get(index) else {
+        let Some(tool) = policy.options.custom_tools.get(index) else {
             return Err(ToolError::new("custom tool is not available"));
         };
         let (args, jq) = tool.build_call(args)?;
         tracing::debug!(tool = %tool.name, operation = tool.operation.tool_name, "пользовательский инструмент");
-        self.run_operation(client, tool.operation, args, jq).await
+        self.run_operation(policy, client, tool.operation, args, jq)
+            .await
     }
 }
 
@@ -664,7 +768,8 @@ fn scrub_token_json(client: &ApiClient, value: &mut Value) {
 
 impl ServerHandler for WikiServer {
     fn get_info(&self) -> ServerConfig {
-        let capabilities = if self.inner.options.dynamic_toolsets {
+        let policy = self.session.policy();
+        let capabilities = if policy.options.dynamic_toolsets {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
@@ -677,7 +782,7 @@ impl ServerHandler for WikiServer {
                 Implementation::new(SERVER_NAME, env!("CARGO_PKG_VERSION"))
                     .with_title("Yandex Wiki"),
             )
-            .with_instructions(self.inner.instructions.clone())
+            .with_instructions(policy.instructions.clone())
     }
 
     async fn list_tools(
@@ -714,8 +819,7 @@ impl ServerHandler for WikiServer {
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
         // Подписка нужна только для смены списка инструментов в динамическом режиме.
-        self.inner
-            .options
+        self.options()
             .dynamic_toolsets
             .then(|| requested.supported_by(&self.get_info().capabilities))
     }
@@ -984,6 +1088,8 @@ pub fn server_instructions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiki_api::ApiToken;
+    use wiki_api::executor::{ClientConfig, Credentials, OrgId};
 
     fn instructions(options: &ServerOptions) -> String {
         let registry = ToolRegistry::new(options).unwrap();
@@ -993,6 +1099,75 @@ mod tests {
             FilePolicy::disabled()
         };
         server_instructions(options, &registry, &files)
+    }
+
+    fn live_server(options: ServerOptions) -> WikiServer {
+        let mut config = ClientConfig::new(
+            Some(Credentials::oauth(ApiToken::new("test"))),
+            Some(OrgId::Yandex360("12345".into())),
+        )
+        .unwrap();
+        config.base_url = "http://localhost".parse().unwrap();
+        let client = ApiClient::new(config).unwrap();
+        WikiServer::new(client, options, FilePolicy::new(&[]).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn apply_policy_changes_the_tool_list_and_access_live() {
+        let server = live_server(ServerOptions::default());
+        let before = server.registry().len();
+
+        // Политика с write-доступом: появляются write-инструменты и меняются инструкции.
+        let write = ServerOptions {
+            max_access: AccessLevel::Write,
+            ..ServerOptions::default()
+        };
+        server
+            .apply_policy(write, FilePolicy::new(&[]).unwrap())
+            .unwrap();
+        let after = server.registry();
+        assert!(after.len() > before, "write tools should appear");
+        assert!(
+            server.instructions().contains("(write access)"),
+            "{}",
+            server.instructions()
+        );
+        // Поколение выросло: подписки и следующий call_tool уведомят клиента.
+        assert!(server.session.generation() > 0);
+    }
+
+    #[tokio::test]
+    async fn apply_policy_keeps_the_agent_enabled_toolsets() {
+        let options = ServerOptions {
+            dynamic_toolsets: true,
+            toolsets: Some(Vec::new()),
+            ..ServerOptions::default()
+        };
+        let server = live_server(options.clone());
+        // Агент включает набор на лету: реестр растёт.
+        server
+            .call(
+                "enable_toolset",
+                serde_json::json!({ "toolset": "pages" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .await
+            .unwrap();
+        let enabled = server.registry().len();
+
+        // Обновление политики (другие пути файлов) не отменяет выбор агента.
+        server
+            .apply_policy(options.clone(), FilePolicy::new(&[]).unwrap())
+            .unwrap();
+        assert_eq!(server.registry().len(), enabled);
+        assert!(
+            server
+                .registry()
+                .enabled_toolsets()
+                .contains(&"pages".to_owned())
+        );
     }
 
     #[test]

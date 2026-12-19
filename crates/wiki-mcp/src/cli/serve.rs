@@ -182,13 +182,116 @@ async fn run_stdio(profile: &str) -> anyhow::Result<()> {
         roots = %setup.files.describe_roots(),
         "запуск MCP-сервера Wiki"
     );
-    let running = setup
-        .server()?
+    let server = setup.server()?;
+    // Живые настройки: фоновый поток пересчитывает политику (настройки профиля,
+    // одобрения, права групп агента) и применяет её без перезапуска клиента. Отдельный
+    // поток, а не задача tokio: чтение keychain и approval-хранилища — блокирующие
+    // вызовы, и хранилище не Send. `apply_policy` синхронный, поэтому потоку всё равно.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refresh = {
+        let stop = stop.clone();
+        let server = server.clone();
+        let profile = profile.to_owned();
+        std::thread::spawn(move || refresh_policy(server, repo, profile, stop))
+    };
+    let running = server
         .serve(stdio())
         .await
         .context("MCP initialization over stdio failed")?;
     running.waiting().await.context("MCP server task failed")?;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = refresh.join();
     Ok(())
+}
+
+/// Живое обновление политики: раз в секунду перечитывает настройки профиля, одобренные
+/// права и права групп агента; изменившиеся правила применяет к живому серверу
+/// ([`WikiServer::apply_policy`]) — следующий вызов инструмента и `tools/list` отвечают
+/// по-новому, клиент получает `notifications/tools/list_changed`. Сбой тика (нет
+/// хранилища, неизвестный набор) пропускается: продолжает действовать прежняя политика.
+fn refresh_policy(
+    server: WikiServer,
+    repo: ProfileRepo,
+    profile: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut applied: Option<(ServerOptions, FilePolicy)> = None;
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let settings = match repo.get_or_default(&profile) {
+            Ok(settings) => settings,
+            Err(err) => {
+                tracing::warn!(%err, "не удалось перечитать настройки профиля");
+                continue;
+            }
+        };
+        // Хранилище одобрений не Send: в этом потоке оно создаётся заново на каждый тик.
+        let approvals = approval::platform_store(EXE_STEM);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut setup = match Setup::load(
+            &profile,
+            &settings,
+            &repo,
+            &KeyringStore,
+            approvals.as_deref(),
+        ) {
+            Ok(setup) => setup,
+            Err(err) => {
+                tracing::warn!(%err, "не удалось пересобрать политику сервера");
+                continue;
+            }
+        };
+        #[cfg(unix)]
+        {
+            // Права групп агента поверх одобренных прав профиля; ворота здесь не
+            // строятся: сервер уже работает, незакреплённый агент не появляется.
+            if let Some(rights) = agent_group_rights(&profile) {
+                narrow(&mut setup, &rights);
+            }
+        }
+        let options = setup.options.clone();
+        let files = setup.files.clone();
+        let changed = !matches!(
+            &applied,
+            Some((last_options, last_files)) if *last_options == options && *last_files == files
+        );
+        if !changed {
+            continue;
+        }
+        if let Err(err) = server.apply_policy(options.clone(), files.clone()) {
+            tracing::warn!(%err, "не удалось применить новую политику сервера");
+            continue;
+        }
+        applied = Some((options, files));
+        let (options, files) = applied.as_ref().unwrap();
+        tracing::info!(
+            profile,
+            access = ?options.max_access,
+            toolsets = ?options.toolsets,
+            roots = %files.describe_roots(),
+            "политика сервера обновлена без перезапуска"
+        );
+    }
+}
+
+/// Права групп агента, который запустил сервер; `None` — на Windows или при сбое
+/// чтения (сбой не открывает доступ: действует прежнее сужение). Запись подключения
+/// не обновляется: это делает только запуск сервера.
+#[cfg(unix)]
+fn agent_group_rights(profile: &str) -> Option<crate::access::GroupRights> {
+    use mcp_kit::access::agent;
+    use mcp_kit::access::bindings;
+
+    let identity = agent::detect();
+    let bound = bindings::bound_groups(EXE_STEM, profile, &identity.key).ok()?;
+    let (rights, warnings) = crate::access::effective(&bound).ok()?;
+    for warning in &warnings {
+        tracing::warn!(agent = %identity.key, "{warning}");
+    }
+    Some(rights)
 }
 
 /// Определяет агента, записывает подключение и решает: ворота или права групп. Возвращает
@@ -248,8 +351,24 @@ fn resolve_agent_access(
     for warning in &warnings {
         eprintln!("wiki-mcp: {warning}");
     }
-    // Группа выдаёт агенту права в рамках того, что владелец настроил и одобрил профилю:
-    // пересечение, не расширение.
+    narrow(setup, &rights);
+    tracing::info!(
+        profile,
+        agent = %identity.key,
+        groups = %bound.join(", "),
+        access = ?setup.options.max_access,
+        toolsets = ?setup.options.toolsets,
+        excluded = rights.exclude_paths.len(),
+        "права агента применены"
+    );
+    None
+}
+
+/// Сужает настройки сервера правами групп: уровень — минимум, наборы — пересечение,
+/// пути — исключения поверх корней профиля. Группа выдаёт агенту права в рамках того,
+/// что владелец настроил и одобрил профилю: пересечение, не расширение.
+#[cfg(unix)]
+fn narrow(setup: &mut Setup, rights: &crate::access::GroupRights) {
     let level = rights.level();
     if level < setup.options.max_access {
         setup.options.max_access = level;
@@ -269,15 +388,17 @@ fn resolve_agent_access(
                 .collect(),
         );
     }
-    tracing::info!(
-        profile,
-        agent = %identity.key,
-        groups = %bound.join(", "),
-        access = ?setup.options.max_access,
-        toolsets = ?setup.options.toolsets,
-        "права агента применены"
-    );
-    None
+    if !rights.exclude_paths.is_empty() {
+        // Пути сужаются поверх уже одобренных корней профиля: недоступные исключения
+        // пропускаются самой политикой с предупреждением.
+        setup.files = setup.files.with_denied(
+            &rights
+                .exclude_paths
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>(),
+        );
+    }
 }
 
 async fn run_http(path: &Path) -> anyhow::Result<()> {

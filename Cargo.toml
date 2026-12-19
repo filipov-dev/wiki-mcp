@@ -3,10 +3,10 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.8.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://sourcecraft.dev/filipov-dev/wiki-mcp"
+repository = "https://github.com/filipov-dev/wiki-mcp"
 rust-version = "1.88"
 
 [workspace.lints.rust]

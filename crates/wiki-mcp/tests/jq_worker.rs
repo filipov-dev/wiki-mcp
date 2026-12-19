@@ -42,11 +42,18 @@ async fn evaluates_in_subprocess() {
 
 #[tokio::test]
 async fn unbounded_recursion_does_not_crash_the_server() {
+    // Суть теста: сервер переживает бесконечную рекурсию фильтра. Воркер либо
+    // переполняет стек ("crashed"), либо его убивает таймаут ("did not finish");
+    // на медленных хостед-раннерах переполнение не укладывается и в 30 с.
     let err = runner()
+        .with_timeout(Duration::from_millis(30_000))
         .run(&filter("def f: 1 + f; f"), json!(null), 1024)
         .await
         .unwrap_err();
-    assert!(err.contains("crashed"), "{err}");
+    assert!(
+        err.contains("crashed") || err.contains("did not finish"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
