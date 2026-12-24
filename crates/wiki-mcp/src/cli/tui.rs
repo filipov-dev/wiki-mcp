@@ -288,6 +288,33 @@ impl ServiceAdapter for WikiAdapter<'_> {
         result
     }
 
+    async fn group_choices(
+        &self,
+        profile: &str,
+        _name: &str,
+        key: &str,
+    ) -> Result<Vec<String>, String> {
+        if key != "exclude paths" {
+            return Err("not supported".into());
+        }
+        let allow: Vec<String> = self
+            .settings_of(profile)?
+            .allow_path
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        // Пустой allow_path — от корня Вики: список всё равно живой.
+        let roots: Vec<String> = if allow.is_empty() {
+            vec![String::new()]
+        } else {
+            allow
+        };
+        let session = self.session(profile).await?;
+        let result = page_paths(&session, &roots).await;
+        session.close().await;
+        result
+    }
+
     fn reregister(&self, registration: &Registration) -> Result<String, String> {
         reregister(
             registration,
@@ -357,9 +384,9 @@ impl ServiceAdapter for WikiAdapter<'_> {
         delete_group_with(&registry, &rights, &agents, &self.repo, name)
     }
 
-    fn load_group(&self, profile: &str, name: &str) -> Result<Vec<GroupRow>, String> {
+    fn load_group(&self, _profile: &str, name: &str) -> Result<Vec<GroupRow>, String> {
         let rights = groups_store()?;
-        load_group_with(&rights, &self.settings_of(profile)?, name)
+        load_group_with(&rights, name)
     }
 
     fn save_group(&self, name: &str, values: &[(String, String)]) -> Result<(), String> {
@@ -689,14 +716,9 @@ fn delete_group_with(
 }
 
 /// Содержимое группы для вкладки Groups: уровень доступа (цикл), наборы инструментов
-/// и исключённые пути (чеклисты). Варианты путей — `allow_path` профиля: исключать
-/// имеет смысл только то, что профилю разрешено. Группа без сохранённых прав
-/// показывает минимальные.
-fn load_group_with(
-    rights_store: &dyn PolicyStore,
-    settings: &ProfileSettings,
-    name: &str,
-) -> Result<Vec<GroupRow>, String> {
+/// (чеклист) и исключённые пути (живой список страниц, `dynamic`). Группа без
+/// сохранённых прав показывает минимальные.
+fn load_group_with(rights_store: &dyn PolicyStore, name: &str) -> Result<Vec<GroupRow>, String> {
     let rights = crate::access::load_rights_with(rights_store, name)
         .map_err(|err| format!("{err:#}"))?
         .unwrap_or_else(crate::access::GroupRights::minimal);
@@ -706,11 +728,6 @@ fn load_group_with(
             .into_iter()
             .map(|toolset| toolset.slug.to_owned()),
     );
-    let path_choices: Vec<String> = settings
-        .allow_path
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
     Ok(vec![
         GroupRow {
             key: "level".into(),
@@ -720,6 +737,7 @@ fn load_group_with(
                 .map(String::from)
                 .collect(),
             multi: false,
+            dynamic: false,
         },
         GroupRow {
             key: "toolsets".into(),
@@ -730,12 +748,15 @@ fn load_group_with(
             },
             choices: toolset_choices,
             multi: true,
+            dynamic: false,
         },
         GroupRow {
             key: "exclude paths".into(),
             value: rights.exclude_paths.join(","),
-            choices: path_choices,
+            // Живой список: дерево страниц запрашивается при Enter (page_paths).
+            choices: vec![],
             multi: true,
+            dynamic: true,
         },
     ])
 }
@@ -801,6 +822,76 @@ fn save_group_with(
     };
     let raw = serde_json::to_string(&rights).map_err(|err| err.to_string())?;
     rights_store.save(name, &raw).map_err(|err| err.to_string())
+}
+
+/// Живые пути страниц для чеклиста `exclude paths`: потомки каждого корня
+/// (`allow_path`; пустой корень — от корня Вики), выдача по курсорам до конца.
+/// Повторы убираются, порядок алфавитный — чеклист стабилен между запросами.
+async fn page_paths(session: &Session, roots: &[String]) -> Result<Vec<String>, String> {
+    let mut seen = BTreeSet::new();
+    for slug in roots {
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            if pages > 50 {
+                return Err("too many pages of results: narrow `allow_path`".into());
+            }
+            let mut arguments = json!({ "slug": slug, "page_size": 100 });
+            if let Some(cursor) = &cursor {
+                arguments["cursor"] = json!(cursor.as_str());
+            }
+            let result = session
+                .call("list_page_descendants", object(arguments))
+                .await
+                .map_err(|err| err.to_string())?;
+            let (paths, next) = paths_from_result(&result)?;
+            seen.extend(paths);
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
+/// Пути страниц и курсор следующей выдачи из ответа `list_page_descendants`;
+/// ошибка инструмента — первой строкой текста.
+fn paths_from_result(result: &CallToolResult) -> Result<(Vec<String>, Option<String>), String> {
+    let text = result
+        .content
+        .iter()
+        .find_map(|content| match content {
+            ContentBlock::Text(text) => Some(text.text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if result.is_error == Some(true) {
+        let first = text.lines().next().unwrap_or("error");
+        let first: String = first.chars().take(160).collect();
+        return Err(first);
+    }
+    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let paths = body
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("slug").and_then(Value::as_str))
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok((paths, cursor_of(&body)))
+}
+
+/// `next_cursor` ответа, если он есть и не null.
+fn cursor_of(body: &Value) -> Option<String> {
+    body.get("next_cursor")
+        .and_then(Value::as_str)
+        .map(String::from)
 }
 
 /// Пользователь токена и его организация по ответу `GET /v1/users/me`; ошибка — первой
@@ -1104,16 +1195,11 @@ mod tests {
         // Temp-каталог абсолютен на любой платформе: сохранение требует абсолютных
         // путей и на Windows тоже.
         let docs = std::env::temp_dir().join("wiki-groups-docs");
-        let inbox = std::env::temp_dir().join("wiki-groups-inbox");
         let secret = docs.join("secret");
-        let settings = ProfileSettings {
-            allow_path: vec![docs.clone(), inbox.clone()],
-            ..ProfileSettings::default()
-        };
 
-        // Группа без содержимого показывает минимальные строки; toolsets и пути —
-        // мультивыбор по допустимым значениям.
-        let rows = load_group_with(&rights, &settings, "news").unwrap();
+        // Группа без содержимого показывает минимальные строки; toolsets —
+        // мультивыбор по статическим значениям, пути — живой список.
+        let rows = load_group_with(&rights, "news").unwrap();
         assert_eq!(rows[0].key, "level");
         assert_eq!(rows[0].value, "read");
         assert_eq!(rows[0].choices, ["read", "write", "destructive"]);
@@ -1125,10 +1211,12 @@ mod tests {
         assert_eq!(rows[2].key, "exclude paths");
         assert_eq!(rows[2].value, "");
         assert!(rows[2].multi);
-        assert_eq!(
-            rows[2].choices,
-            [docs.display().to_string(), inbox.display().to_string()]
-        );
+        // Пути живые: варианты запрашиваются у источника при `Enter` (page_paths),
+        // статических choices у строки нет.
+        assert!(rows[2].dynamic);
+        assert!(rows[2].choices.is_empty());
+        assert!(!rows[0].dynamic);
+        assert!(!rows[1].dynamic);
 
         // Уровень и «все наборы».
         save_group_with(
@@ -1140,7 +1228,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let rows = load_group_with(&rights, &settings, "news").unwrap();
+        let rows = load_group_with(&rights, "news").unwrap();
         assert_eq!(rows[0].value, "write");
         assert_eq!(rows[1].value, "all");
         let saved = crate::access::load_rights_with(&rights, "news")
@@ -1158,7 +1246,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let rows = load_group_with(&rights, &settings, "news").unwrap();
+        let rows = load_group_with(&rights, "news").unwrap();
         assert_eq!(rows[1].value, "pages,grids");
 
         // Исключённые пути: абсолютность обязательна, повтор убирается.
@@ -1193,7 +1281,7 @@ mod tests {
             )
             .is_err()
         );
-        let rows = load_group_with(&rights, &settings, "news").unwrap();
+        let rows = load_group_with(&rights, "news").unwrap();
         assert_eq!(
             rows[2].value,
             format!("{},{}", docs.display(), secret.display())
