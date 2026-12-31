@@ -388,16 +388,12 @@ fn narrow(setup: &mut Setup, rights: &crate::access::GroupRights) {
                 .collect(),
         );
     }
+    // Исключённые поддеревья страниц: слаговые чтения (`get_page`,
+    // `list_page_descendants`) запрещаются, выдача списков фильтруется
+    // (см. `page_slug_denied`/`filter_listed_pages` в core). FilePolicy их
+    // не касается: страницы — не файлы.
     if !rights.exclude_paths.is_empty() {
-        // Пути сужаются поверх уже одобренных корней профиля: недоступные исключения
-        // пропускаются самой политикой с предупреждением.
-        setup.files = setup.files.with_denied(
-            &rights
-                .exclude_paths
-                .iter()
-                .map(PathBuf::from)
-                .collect::<Vec<_>>(),
-        );
+        setup.options.excluded_pages = rights.exclude_paths.clone();
     }
 }
 

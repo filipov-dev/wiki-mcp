@@ -805,9 +805,12 @@ fn save_group_with(
         if path.is_empty() {
             continue;
         }
-        if !Path::new(path).is_absolute() {
+        // Путь страницы — слаг относительно корня Вики (`homepage/infrastructure/vpn`):
+        // абсолютные пути и `..` в нём не имеют смысла.
+        if path.starts_with('/') || path.split('/').any(|part| part == "..") {
             return Err(format!(
-                "the group `{name}`: excluded path `{path}` must be absolute"
+                "the group `{name}`: excluded path `{path}` must be a page slug relative to \
+                 the wiki root (no leading `/`, no `..`)"
             ));
         }
         paths.push(path.to_owned());
@@ -1192,10 +1195,8 @@ mod tests {
     #[test]
     fn group_contents_round_trip_through_the_rows() {
         let rights = MemoryPolicyStore::default();
-        // Temp-каталог абсолютен на любой платформе: сохранение требует абсолютных
-        // путей и на Windows тоже.
-        let docs = std::env::temp_dir().join("wiki-groups-docs");
-        let secret = docs.join("secret");
+        let slug_servers = "homepage/infrastructure/servers".to_owned();
+        let slug_vpn = "homepage/infrastructure/vpn".to_owned();
 
         // Группа без содержимого показывает минимальные строки; toolsets —
         // мультивыбор по статическим значениям, пути — живой список.
@@ -1249,7 +1250,8 @@ mod tests {
         let rows = load_group_with(&rights, "news").unwrap();
         assert_eq!(rows[1].value, "pages,grids");
 
-        // Исключённые пути: абсолютность обязательна, повтор убирается.
+        // Исключённые пути — слаги страниц: пробелы по краям отбрасываются,
+        // повтор убирается, порядок сортируется.
         save_group_with(
             &rights,
             "news",
@@ -1258,7 +1260,7 @@ mod tests {
                 ("toolsets".to_owned(), "pages,grids".to_owned()),
                 (
                     "exclude paths".to_owned(),
-                    format!(" {}, {} ", secret.display(), docs.display()),
+                    format!(" {}, {} ", slug_servers, slug_vpn),
                 ),
             ],
         )
@@ -1266,9 +1268,29 @@ mod tests {
         let saved = crate::access::load_rights_with(&rights, "news")
             .unwrap()
             .unwrap();
+        // sort в save_group_with: алфавитный порядок.
         assert_eq!(
             saved.exclude_paths,
-            [docs.display().to_string(), secret.display().to_string()]
+            [slug_servers.clone(), slug_vpn.clone()]
+        );
+        let rows = load_group_with(&rights, "news").unwrap();
+        // Значение строки — отсортированный список (sort в save_group_with).
+        assert_eq!(rows[2].value, format!("{},{}", slug_servers, slug_vpn));
+
+        // Слаги относительны: сохраняются. `..` и ведущий `/` отклоняются.
+        assert!(
+            save_group_with(
+                &rights,
+                "news",
+                &[
+                    ("level".to_owned(), "read".to_owned()),
+                    (
+                        "exclude paths".to_owned(),
+                        "homepage/infrastructure/vpn/routes".to_owned()
+                    ),
+                ],
+            )
+            .is_ok()
         );
         assert!(
             save_group_with(
@@ -1276,16 +1298,47 @@ mod tests {
                 "news",
                 &[
                     ("level".to_owned(), "read".to_owned()),
-                    ("exclude paths".to_owned(), "relative/path".to_owned())
+                    ("exclude paths".to_owned(), "../parent".to_owned())
                 ],
             )
             .is_err()
         );
-        let rows = load_group_with(&rights, "news").unwrap();
-        assert_eq!(
-            rows[2].value,
-            format!("{},{}", docs.display(), secret.display())
+        assert!(
+            save_group_with(
+                &rights,
+                "news",
+                &[
+                    ("level".to_owned(), "read".to_owned()),
+                    ("exclude paths".to_owned(), "/absolute".to_owned())
+                ],
+            )
+            .is_err()
         );
+        assert!(rows[2].multi);
+        // Пути живые: варианты запрашиваются у источника при `Enter` (page_paths),
+        // статических choices у строки нет.
+        assert!(rows[2].dynamic);
+        assert!(rows[2].choices.is_empty());
+        assert!(!rows[0].dynamic);
+        assert!(!rows[1].dynamic);
+
+        // Уровень и «все наборы».
+        save_group_with(
+            &rights,
+            "news",
+            &[
+                ("level".to_owned(), "write".to_owned()),
+                ("toolsets".to_owned(), "all".to_owned()),
+            ],
+        )
+        .unwrap();
+        let rows = load_group_with(&rights, "news").unwrap();
+        assert_eq!(rows[0].value, "write");
+        assert_eq!(rows[1].value, "all");
+        let saved = crate::access::load_rights_with(&rights, "news")
+            .unwrap()
+            .unwrap();
+        assert!(saved.all_toolsets);
 
         // Неверные значения не сохраняются.
         assert!(
@@ -1320,6 +1373,16 @@ mod tests {
             save_group_with(&rights, "a b", &[("level".to_owned(), "read".to_owned())]).is_err()
         );
 
+        // Слаг-проверки выше перезаписали группу: возвращаем рабочее состояние.
+        save_group_with(
+            &rights,
+            "news",
+            &[
+                ("level".to_owned(), "destructive".to_owned()),
+                ("toolsets".to_owned(), "pages,grids".to_owned()),
+            ],
+        )
+        .unwrap();
         let saved = crate::access::load_rights_with(&rights, "news")
             .unwrap()
             .unwrap();

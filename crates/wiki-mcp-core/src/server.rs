@@ -208,6 +208,35 @@ impl Session {
     }
 }
 
+/// Слаг под исключённым поддеревом: сам корень или ниже него (`ex` + `/`).
+fn page_slug_denied(slug: &str, excluded: &[String]) -> bool {
+    excluded.iter().any(|ex| {
+        slug == ex
+            || slug
+                .strip_prefix(ex)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Убирает из выдачи `list_page_descendants` страницы исключённых поддеревьев
+/// (вместе с их подстраницами): id исключённых страниц не утекают агенту.
+/// Курсор не трогается: он непрозрачный, фильтр применяется к каждой странице
+/// выдачи отдельно. Не-JSON ответ возвращается как есть.
+fn filter_listed_pages(text: &str, excluded: &[String]) -> String {
+    let mut body: Value = match serde_json::from_str(text) {
+        Ok(body) => body,
+        Err(_) => return text.to_owned(),
+    };
+    if let Some(results) = body.get_mut("results").and_then(Value::as_array_mut) {
+        results.retain(|item| {
+            item.get("slug")
+                .and_then(Value::as_str)
+                .is_none_or(|slug| !page_slug_denied(slug, excluded))
+        });
+    }
+    body.to_string()
+}
+
 impl WikiServer {
     /// Создаёт сервер с токеном клиента API ([`TokenSource::Client`]).
     /// Ошибка — неизвестный набор инструментов в `options.toolsets` или конфликт имён
@@ -535,6 +564,16 @@ impl WikiServer {
         op: &'static OperationDef,
         mut args: JsonObject,
     ) -> Result<String, ToolError> {
+        // Живой ACL страниц: слаговые чтения исключённых поддеревьев запрещаются,
+        // выдача списков фильтруется — id исключённых страниц не утекают агенту.
+        if !policy.options.excluded_pages.is_empty()
+            && let Some(slug) = args.get("slug").and_then(Value::as_str)
+            && page_slug_denied(slug, &policy.options.excluded_pages)
+        {
+            return Err(ToolError::new(format!(
+                "page `{slug}` is excluded for this agent's group"
+            )));
+        }
         // Фильтр проверяется до запроса: ошибка в нём не должна появиться после записи.
         // У операций с двоичным ответом аргумента `jq` нет: его отклонит `build_request`.
         let jq = if takes_jq(op) {
@@ -542,7 +581,15 @@ impl WikiServer {
         } else {
             None
         };
-        self.run_operation(policy, client, op, args, jq).await
+        let text = self.run_operation(policy, client, op, args, jq).await?;
+        let text = if op.tool_name == "list_page_descendants"
+            && !policy.options.excluded_pages.is_empty()
+        {
+            filter_listed_pages(&text, &policy.options.excluded_pages)
+        } else {
+            text
+        };
+        Ok(text)
     }
 
     /// Запрос операции `op` с уже проверенным фильтром.
@@ -1287,5 +1334,47 @@ mod tests {
         );
         assert!(cursors(&serde_json::json!({"id": 1})).is_none());
         assert!(cursors(&serde_json::json!([{"next_cursor": "x"}])).is_none());
+    }
+    #[test]
+    fn page_slug_denied_covers_the_root_and_the_subtree() {
+        let excluded = vec!["homepage/infrastructure/vpn".to_owned()];
+        assert!(page_slug_denied("homepage/infrastructure/vpn", &excluded));
+        assert!(page_slug_denied(
+            "homepage/infrastructure/vpn/routes",
+            &excluded
+        ));
+        // Похожие, но другие поддеревья не исключены.
+        assert!(!page_slug_denied("homepage/infrastructure/vpn2", &excluded));
+        assert!(!page_slug_denied("homepage", &excluded));
+        assert!(!page_slug_denied(
+            "homepage/infrastructure/servers",
+            &excluded
+        ));
+    }
+
+    #[test]
+    fn filter_listed_pages_removes_excluded_items_and_keeps_the_rest() {
+        let body = r#"{"results":[
+            {"id":"1","slug":"homepage/infrastructure"},
+            {"id":"2","slug":"homepage/infrastructure/vpn"},
+            {"id":"3","slug":"homepage/infrastructure/vpn/routes"},
+            {"id":"4","slug":"homepage/infrastructure/servers"}
+        ],"next_cursor":null}"#;
+        let filtered = filter_listed_pages(body, &["homepage/infrastructure/vpn".to_owned()]);
+        let value: Value = serde_json::from_str(&filtered).unwrap();
+        let slugs: Vec<String> = value["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["slug"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            slugs,
+            ["homepage/infrastructure", "homepage/infrastructure/servers"]
+        );
+        assert_eq!(value["next_cursor"], Value::Null);
+
+        // Не-JSON ответ возвращается как есть.
+        assert_eq!(filter_listed_pages("oops", &[]), "oops");
     }
 }

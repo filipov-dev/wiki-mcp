@@ -95,6 +95,11 @@ pub struct ServerOptions {
     /// Профиль токена, с которым запущен сервер; подставляется в подсказки инструкций
     /// (`wiki-mcp auth login --profile …`).
     pub profile: Option<String>,
+    /// Поддеревья страниц (слаги относительно корня Вики), исключённые для агента
+    /// группами доступа: слаговые чтения (`get_page`, `list_page_descendants`)
+    /// запрещаются, а выдача списков фильтруется — id исключённых страниц не
+    /// утекают. Пусто — ничего не исключено.
+    pub excluded_pages: Vec<String>,
 }
 
 /// `jq` в сравнении не участвует: способ исполнения фильтров выбирает транспорт,
@@ -107,6 +112,7 @@ impl PartialEq for ServerOptions {
             && self.custom_tools == other.custom_tools
             && self.local_machine == other.local_machine
             && self.profile == other.profile
+            && self.excluded_pages == other.excluded_pages
     }
 }
 
@@ -120,6 +126,7 @@ impl Default for ServerOptions {
             custom_tools: Vec::new(),
             local_machine: true,
             profile: None,
+            excluded_pages: Vec::new(),
         }
     }
 }
