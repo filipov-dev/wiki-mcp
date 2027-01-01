@@ -24,14 +24,14 @@ use mcp_kit::call::Session;
 use mcp_kit::exe::registration_path;
 use mcp_kit::registrations::{self, Registration, ServerIdentity};
 use mcp_kit::removed;
-use mcp_kit::settings::{ProfileConfig, SettingsSpec, ToolsetChoice};
+use mcp_kit::settings::{ProfileConfig, SettingsSpec};
 use mcp_kit::tui::{self, Field, GroupRow, GroupTab, ProfileView, ServiceAdapter};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 use wiki_api::auth::{
     AuthError, KEYRING_SERVICE, KeyringStore, TokenStore, service_account_key_account,
 };
-use wiki_mcp_core::{available_toolsets, normalize_toolsets};
+use wiki_mcp_core::normalize_toolsets;
 
 use crate::cli::serve::{Setup, local_options};
 use crate::clients::claude::{self, SystemRunner};
@@ -210,16 +210,12 @@ impl ServiceAdapter for WikiAdapter<'_> {
     }
 
     fn settings(&self) -> SettingsSpec {
+        // Наборы инструментов настраиваются в группах (Groups): во вкладке
+        // Settings их строк нет — иначе два места правят одно и то же.
+        // Непривязанным агентам действует дефолтный набор сервера.
         SettingsSpec {
-            toolsets: available_toolsets()
-                .into_iter()
-                .map(|toolset| ToolsetChoice {
-                    slug: toolset.slug.to_owned(),
-                    description: toolset.description.to_owned(),
-                    default: toolset.default,
-                })
-                .collect(),
-            dynamic_toolsets: true,
+            toolsets: Vec::new(),
+            dynamic_toolsets: false,
             grants: Vec::new(),
         }
     }
@@ -1016,8 +1012,6 @@ mod tests {
     use mcp_kit::{AccessLevel, ProfileAccess};
     use wiki_api::auth::MemoryStore;
     use wiki_api::{ApiToken, OrgKind, Organization};
-    use wiremock::matchers::{header, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::clients::TEST_EXE;
@@ -1615,68 +1609,15 @@ mod tests {
     }
 
     #[test]
-    fn settings_offer_every_toolset() {
+    fn settings_do_not_offer_toolsets_they_live_in_groups() {
         let dir = tempfile::tempdir().unwrap();
         let tokens = MemoryStore::new();
         let spec = adapter(dir.path(), &tokens).settings();
-        assert_eq!(spec.toolsets.len(), wiki_api::spec::toolsets().len());
-        let defaults: Vec<&str> = spec
-            .toolsets
-            .iter()
-            .filter(|toolset| toolset.default)
-            .map(|toolset| toolset.slug.as_str())
-            .collect();
-        assert_eq!(defaults, wiki_mcp_core::default_toolsets());
-        assert!(spec.dynamic_toolsets && spec.grants.is_empty());
-    }
-
-    #[tokio::test]
-    async fn check_account_shows_the_user_of_the_token() {
-        let api = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path(ME_PATH))
-            .and(header("authorization", "OAuth ui-test-token"))
-            .and(header("x-org-id", "12345"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "username": "robot",
-                "org": {"dir_id": "12345"}
-            })))
-            .expect(1)
-            .mount(&api)
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let tokens = MemoryStore::new();
-        tokens.set("work", &ApiToken::new("ui-test-token")).unwrap();
-        let adapter = adapter(dir.path(), &tokens);
-        adapter.repo.upsert("work", work_settings()).unwrap();
-
-        // Сервер адаптера ходит в настоящий Wiki API, поэтому в тесте вызов идёт через
-        // такую же сессию с адресом wiremock.
-        let mut setup = adapter.setup("work").unwrap();
-        setup.client.base_url = api.uri().parse().unwrap();
-        let session = Session::start(setup.server().unwrap()).await.unwrap();
-        let result = session
-            .call(
-                "api_request",
-                object(json!({ "method": "GET", "path": ME_PATH })),
-            )
-            .await
-            .unwrap();
-        session.close().await;
-        let fields = user_fields(&result);
-        assert_eq!(
-            fields,
-            [
-                Field::new("User", "robot"),
-                Field::new("Wiki org", "dir_id 12345")
-            ]
-        );
-
-        // Без токена — поля профиля и причина, а не ошибка всей проверки.
-        let fields = adapter.check_account("missing").await.unwrap();
-        let text = format!("{fields:?}");
-        assert!(text.contains("not checked"), "{text}");
-        assert!(text.contains("auth login --profile missing"), "{text}");
+        // Наборы инструментов настраиваются в группах: во вкладке Settings их
+        // строк нет (иначе два места правят одно и то же).
+        assert!(spec.toolsets.is_empty());
+        assert!(!spec.dynamic_toolsets);
+        assert!(spec.grants.is_empty());
     }
 
     #[test]

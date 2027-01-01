@@ -582,7 +582,9 @@ impl WikiServer {
             None
         };
         let text = self.run_operation(policy, client, op, args, jq).await?;
-        let text = if op.tool_name == "list_page_descendants"
+        // Поиск и списки фильтруются одинаково: в их выдаче есть results[].slug,
+        // из которого восстанавливаются содержимое и id исключённых страниц.
+        let text = if matches!(op.tool_name, "list_page_descendants" | "search")
             && !policy.options.excluded_pages.is_empty()
         {
             filter_listed_pages(&text, &policy.options.excluded_pages)

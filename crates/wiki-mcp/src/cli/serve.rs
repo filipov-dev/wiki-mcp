@@ -373,6 +373,9 @@ fn narrow(setup: &mut Setup, rights: &crate::access::GroupRights) {
     if level < setup.options.max_access {
         setup.options.max_access = level;
     }
+    // Агент не управляет наборами: реестр пересобирается без
+    // enable_toolset/disable_toolset, состав фиксируется правами группы.
+    setup.options.dynamic_toolsets = false;
     if !rights.all_toolsets {
         // `None` — наборы по умолчанию: пересечение считается с ними.
         let enabled = setup.options.toolsets.clone().unwrap_or_else(|| {
